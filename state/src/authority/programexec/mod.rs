@@ -19,8 +19,8 @@ use swig_assertions::sol_assert_bytes_eq;
 use super::{Authority, AuthorityInfo, AuthorityType};
 use crate::{IntoBytes, SwigAuthenticateError, SwigStateError, Transmutable, TransmutableMut};
 
-const MAX_INSTRUCTION_PREFIX_LEN: usize = 40;
-const IX_PREFIX_OFFSET: usize = 32 + 1 + 7; // program_id + instruction_prefix_len + padding
+pub const MAX_INSTRUCTION_PREFIX_LEN: usize = 40;
+pub const IX_PREFIX_OFFSET: usize = 32 + 1 + 7; // program_id + instruction_prefix_len + padding
 
 /// Standard Program Execution authority implementation.
 ///
