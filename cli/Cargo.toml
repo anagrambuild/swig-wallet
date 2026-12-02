@@ -23,7 +23,7 @@ rand = "0.8"
 tokio = { version = "1.0", features = ["full"] }
 bs58 = "0.5.1"
 hex = "0.4.3"
-swig-sdk = { path = "../rust-sdk" }
+swig-sdk = { git = "https://github.com/anagrambuild/swig-protocol-sdk.git", rev = "7937ccd778e7184cde8e987c90fa82fb64b7733d" }
 openssl = { version = "0.10", features = ["vendored"] }
 solana-sdk = "4.0.1"
 solana-secp256r1-program = "3.0.0"
