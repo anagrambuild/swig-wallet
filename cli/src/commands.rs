@@ -188,7 +188,13 @@ pub fn parse_permission_from_json(permission_json: &Value) -> Result<Permission>
                 anyhow!("Target account is required for program scope permission")
             })?;
             let numeric_type = permission_json["numericType"].as_u64().unwrap_or(0);
-            let limit = permission_json["limit"].as_u64();
+            let limit = match permission_json.get("limit") {
+                None | Some(Value::Null) => None,
+                Some(Value::String(value)) => Some(value.parse::<u128>()?),
+                Some(value) => Some(u128::from(value.as_u64().ok_or_else(|| {
+                    anyhow!("Expected an unsigned integer limit or exact decimal string")
+                })?)),
+            };
             let window = permission_json["window"].as_u64();
             let balance_field_start = permission_json["balanceFieldStart"].as_u64();
             let balance_field_end = permission_json["balanceFieldEnd"].as_u64();
