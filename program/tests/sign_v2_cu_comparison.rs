@@ -42,18 +42,20 @@ fn compare_sign_v2_role_compute_units() {
         token_limit_destination
     );
 
-    // Main ff2929b built for SBPF v1 with platform-tools v1.53, measured on
-    // LiteSVM 0.16. Keep the v3 migration within those existing SignV2 costs.
+    // Authorization locks, paired limits and per-CPI destination enforcement.
+    // Restricted ceilings equal the approved measurements from the pinned SBPF v3
+    // release build at e786993, CI run 42046809735. No additional margin is added.
+    // All retains its existing authorization-lock ceiling.
     for (path, actual, baseline) in [
-        ("All", all, 3_618),
-        ("SOL limit", sol_limit, 5_116),
-        ("SOL destination limit", sol_limit_destination, 5_834),
-        ("Token limit", token_limit, 6_281),
-        ("Token destination limit", token_limit_destination, 7_199),
+        ("All", all, 5_080),
+        ("SOL limit", sol_limit, 6_371),
+        ("SOL destination limit", sol_limit_destination, 6_775),
+        ("Token limit", token_limit, 7_475),
+        ("Token destination limit", token_limit_destination, 8_006),
     ] {
         assert!(
             actual <= baseline,
-            "SignV2 {path} consumed {actual} CU, exceeding the main baseline of {baseline} CU"
+            "SignV2 {path} consumed {actual} CU, exceeding the approved baseline of {baseline} CU"
         );
     }
 }

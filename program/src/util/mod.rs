@@ -12,7 +12,7 @@ use std::mem::MaybeUninit;
 use pinocchio::{
     account_info::AccountInfo,
     cpi::invoke_signed,
-    instruction::{AccountMeta, Instruction, Signer},
+    instruction::{AccountMeta, Instruction, Seed, Signer},
     msg,
     program_error::ProgramError,
     pubkey::Pubkey,
@@ -21,8 +21,9 @@ use pinocchio::{
 };
 use swig_state::{
     action::{
-        all::All, manage_authority::ManageAuthority, replace_authority::ReplaceAuthority, Action,
-        ActionLoader, Permission,
+        all::All, manage_authority::ManageAuthority,
+        manage_authorization_locks::ManageAuthorizationLocks, replace_authority::ReplaceAuthority,
+        Action, ActionLoader, Permission,
     },
     authority::AuthorityType,
     role::{Position, RoleMut},
@@ -31,6 +32,26 @@ use swig_state::{
 };
 
 use crate::error::SwigError;
+
+/// Loads and verifies the stored config seeds before a CPI signs for assets
+/// held directly by that config, including deposits received after migration.
+/// Both legacy and reserved configs use the shared state decoder.
+pub(crate) fn config_signer(
+    account_data: &[u8],
+    config_address: Pubkey,
+) -> Result<[Seed<'_>; 3], ProgramError> {
+    let seeds = swig_state::swig::config_seeds(account_data)?;
+    swig_assertions::check_self_pda(&seeds, &config_address, ProgramError::InvalidSeeds)
+        .map_err(|_| ProgramError::InvalidSeeds)?;
+    Ok(seeds.map(Seed::from))
+}
+
+/// Signing asset accounts must remain usable by the System program.
+pub(crate) fn assert_system_account_invariants(account: &AccountInfo) -> ProgramResult {
+    swig_assertions::check_system_owner(account, SwigError::WalletAddressInvariantViolation)?;
+    swig_assertions::check_zero_data(account, SwigError::WalletAddressInvariantViolation)?;
+    Ok(())
+}
 
 /// Reject grants targeting root in a non-root caller's add/update payload.
 /// Instruction action boundaries are normalized when stored, so scan by header
@@ -55,6 +76,32 @@ pub(crate) fn reject_root_recovery_grants(mut actions: &[u8]) -> ProgramResult {
         actions = &actions[end..];
     }
     Ok(())
+}
+
+/// Returns the `max_duration_slots` a `ManageAuthorizationLocks` action in
+/// `actions` (instruction-encoded) would grant, if any.
+pub(crate) fn requested_lock_duration(mut actions: &[u8]) -> Result<Option<u64>, ProgramError> {
+    while !actions.is_empty() {
+        let header = actions
+            .get(..Action::LEN)
+            .ok_or(ProgramError::InvalidInstructionData)?;
+        let action = unsafe { Action::load_unchecked(header)? };
+        let end = Action::LEN
+            .checked_add(action.length() as usize)
+            .ok_or(ProgramError::InvalidInstructionData)?;
+        let action_data = actions
+            .get(Action::LEN..end)
+            .ok_or(ProgramError::InvalidInstructionData)?;
+        if action.permission()? == Permission::ManageAuthorizationLocks {
+            if action_data.len() != ManageAuthorizationLocks::LEN {
+                return Err(ProgramError::InvalidInstructionData);
+            }
+            let manage = unsafe { ManageAuthorizationLocks::load_unchecked(action_data)? };
+            return Ok(Some(manage.max_duration_slots));
+        }
+        actions = &actions[end..];
+    }
+    Ok(None)
 }
 
 /// Ensures the current role buffer still contains an administrator.
@@ -286,44 +333,61 @@ pub fn hash_except(
     owner: &Pubkey,
     exclude_ranges: &[core::ops::Range<usize>],
 ) -> [u8; 32] {
+    if exclude_ranges.is_empty() {
+        // Whole-account snapshots need only owner + data, not the full range buffer.
+        #[cfg(target_os = "solana")]
+        {
+            let segments = [owner.as_ref(), data];
+            let mut hash = [0u8; 32];
+            unsafe {
+                sol_sha256(
+                    segments.as_ptr().cast::<u8>(),
+                    segments.len() as u64,
+                    hash.as_mut_ptr(),
+                );
+            }
+            return hash;
+        }
+        #[cfg(all(test, not(target_os = "solana")))]
+        return solana_sdk::hash::hashv(&[owner.as_ref(), data]).to_bytes();
+        #[cfg(all(not(test), not(target_os = "solana")))]
+        return [0u8; 32];
+    }
+
     // Maximum possible segments: owner + one before each exclude range + one after
     // all ranges
     const MAX_SEGMENTS: usize = 17; // 1 for owner + 16 for data segments
-    let mut segments: [&[u8]; MAX_SEGMENTS] = [&[]; MAX_SEGMENTS];
-    let mut segment_count = 0;
+    let mut segments = [const { MaybeUninit::<&[u8]>::uninit() }; MAX_SEGMENTS];
 
     // Always include the owner as the first segment
-    segments[0] = owner.as_ref();
-    segment_count = 1;
+    segments[0].write(owner.as_ref());
+    let mut segment_count = 1;
 
     let mut position = 0;
 
-    // If no exclude ranges, hash the entire data after owner
-    if exclude_ranges.is_empty() {
-        segments[segment_count] = data;
-        segment_count += 1;
-    } else {
-        for range in exclude_ranges {
-            // Add bytes before this exclusion range
-            if position < range.start {
-                segments[segment_count] = &data[position..range.start];
-                segment_count += 1;
-            }
-            // Skip to end of exclusion range
-            position = range.end;
-        }
-
-        // Add any remaining bytes after the last exclusion range
-        if position < data.len() {
-            segments[segment_count] = &data[position..];
+    for range in exclude_ranges {
+        // Add bytes before this exclusion range
+        if position < range.start {
+            segments[segment_count].write(&data[position..range.start]);
             segment_count += 1;
         }
+        // Skip to end of exclusion range
+        position = range.end;
+    }
+
+    // Add any remaining bytes after the last exclusion range
+    if position < data.len() {
+        segments[segment_count].write(&data[position..]);
+        segment_count += 1;
     }
 
     let mut data_payload_hash = [0u8; 32];
 
     #[cfg(target_os = "solana")]
     unsafe {
+        // Every entry below segment_count was written before advancing it.
+        // MaybeUninit has the slice reference layout and alignment. The syscall
+        // receives only this initialized prefix.
         let res = sol_sha256(
             segments.as_ptr() as *const u8,
             segment_count as u64,
@@ -333,6 +397,16 @@ pub fn hash_except(
 
     #[cfg(not(target_os = "solana"))]
     let res = 0;
+
+    // Host unit tests must exercise metadata changes as well as balance changes.
+    #[cfg(all(test, not(target_os = "solana")))]
+    {
+        // The prefix is fully initialized, as for the syscall above.
+        let initialized_segments = unsafe {
+            core::slice::from_raw_parts(segments.as_ptr().cast::<&[u8]>(), segment_count)
+        };
+        data_payload_hash = solana_sdk::hash::hashv(initialized_segments).to_bytes();
+    }
 
     data_payload_hash
 }

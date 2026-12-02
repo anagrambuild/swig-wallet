@@ -1,5 +1,7 @@
 # 💳 Swig Wallet Subscription Example
 
+The Rust SDK is maintained in [swig-protocol-sdk](https://github.com/anagrambuild/swig-protocol-sdk/tree/main/solana/rust/sdk). Use the [current Solana SDK guide](https://github.com/anagrambuild/swig-protocol-sdk/blob/main/solana/README.md) for setup and supported APIs. This page is a historical reference; make SDK implementation, tests, and documentation changes in the protocol SDK repository.
+
 This example shows two common subscription scenarios:
 
 1. User creates and sets up their Swig wallet

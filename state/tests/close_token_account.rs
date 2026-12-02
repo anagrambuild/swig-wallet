@@ -11,7 +11,11 @@ fn close_token_account_wire_type_rejects_unknown_discriminants_and_payloads() {
     assert_eq!(Permission::try_from(20), Ok(Permission::CloseSwigAuthority));
     assert_eq!(Permission::try_from(26), Ok(Permission::SubAccountV2Toggle));
     assert_eq!(Permission::try_from(28), Ok(Permission::CloseTokenAccount));
-    for value in [27, 29, u16::MAX] {
+    assert_eq!(
+        Permission::try_from(27),
+        Ok(Permission::ManageAuthorizationLocks)
+    );
+    for value in [29, u16::MAX] {
         assert_eq!(
             Permission::try_from(value),
             Err(SwigStateError::PermissionLoadError.into()),

@@ -23,25 +23,47 @@ use crate::{
     Discriminator, IntoBytes, SwigStateError, Transmutable, TransmutableMut,
 };
 
-/// Generates the seeds for a Swig account.
+/// Generates config seeds for the legacy `swig` namespace only.
+/// For an existing config of either namespace, use [`config_seeds`].
 #[inline(always)]
 pub fn swig_account_seeds(id: &[u8]) -> [&[u8]; 2] {
     [b"swig".as_ref(), id]
 }
 
-/// Generates the seeds for a Swig account with bump seed.
+/// Generates legacy config seeds with a bump. See [`config_seeds`] for stored
+/// configs.
 #[inline(always)]
 pub fn swig_account_seeds_with_bump<'a>(id: &'a [u8], bump: &'a [u8]) -> [&'a [u8]; 3] {
     [b"swig".as_ref(), id, bump]
 }
 
-/// Creates a signer seeds array for a Swig account.
+/// Creates legacy config signer seeds. See [`config_seeds`] for stored configs.
 pub fn swig_account_signer<'a>(id: &'a [u8], bump: &'a [u8; 1]) -> [Seed<'a>; 3] {
     [
         b"swig".as_ref().into(),
         id.as_ref().into(),
         bump.as_ref().into(),
     ]
+}
+
+/// Loads `[prefix, id, bump]` from a config's header and strictly validated
+/// tail. An absent prefix entry means `swig`; reserved configs store their
+/// commitment in `id`. The ID alone cannot identify the config's namespace or
+/// address.
+///
+/// Programs can use these seeds for signing; clients and indexers can pass them
+/// to their public-key library's `create_program_address` with the program ID.
+/// Callers must separately verify the account owner and derived address.
+pub fn config_seeds(account_data: &[u8]) -> Result<[&[u8]; 3], ProgramError> {
+    if account_data.first() != Some(&(Discriminator::SwigConfigAccount as u8)) {
+        return Err(ProgramError::InvalidAccountData);
+    }
+    let parts = Swig::split_parts(account_data)?;
+    Ok([
+        crate::tail::config_seed_prefix::read(parts.tail)?,
+        &parts.state.id,
+        core::slice::from_ref(&parts.state.bump),
+    ])
 }
 
 /// Generates the seeds for a Swig wallet address account.
@@ -441,6 +463,27 @@ impl<'a> SwigBuilder<'a> {
             },
             _ => return Err(SwigStateError::InvalidAuthorityData.into()),
         };
+        if matches!(
+            authority_type,
+            AuthorityType::Secp256k1
+                | AuthorityType::Secp256k1Session
+                | AuthorityType::Secp256r1
+                | AuthorityType::Secp256r1Session
+        ) {
+            let identity = crate::authority::counter::SecpCounter {
+                authority_type,
+                public_key: self.role_buffer[auth_offset..auth_offset + 33]
+                    .try_into()
+                    .unwrap(),
+                counter: 0,
+            };
+            let counter = crate::authority::counter::inherited_counter(
+                &self.role_buffer[..cursor],
+                &identity,
+            )?;
+            self.role_buffer[auth_offset + 36..auth_offset + 40]
+                .copy_from_slice(&counter.to_le_bytes());
+        }
         let size = authority_length + actions_data.len();
         let boundary = cursor + Position::LEN + size;
         // add role to the end of the buffer
@@ -497,7 +540,9 @@ pub struct Swig {
     pub discriminator: u8,
     /// PDA bump seed
     pub bump: u8,
-    /// Unique identifier for this Swig account
+    /// Config seed: the caller's ID for legacy wallets, or the reservation
+    /// commitment for reserved wallets. This is not the config PDA; derive
+    /// that address with the prefix and bump from [`config_seeds`].
     pub id: [u8; 32],
     /// Number of roles in this account
     pub roles: u16,
@@ -612,74 +657,99 @@ impl Swig {
 
     /// Gets a mutable reference to a role by ID.
     pub fn get_mut_role(id: u32, roles: &mut [u8]) -> Result<Option<RoleMut<'_>>, ProgramError> {
-        let mut cursor = 0;
-        let mut found_offset = None;
-        let roles_len = roles.len();
-        while cursor < roles_len {
-            if cursor + Position::LEN > roles_len {
-                return Err(ProgramError::InvalidAccountData);
-            }
-            let offset = cursor + Position::LEN;
-            let position =
-                unsafe { Position::load_unchecked(roles.get_unchecked(cursor..offset))? };
-            if position.id() == id {
-                found_offset = Some(cursor);
-                break;
-            }
+        let Some(offset) = Self::find_role_offset(id, roles)? else {
+            return Ok(None);
+        };
+        Self::get_mut_role_at(offset, roles).map(Some)
+    }
+
+    /// Finds a role by ID, validating each position before following its boundary.
+    pub(crate) fn find_role_offset(id: u32, roles: &[u8]) -> Result<Option<usize>, ProgramError> {
+        let mut offset = 0;
+        while offset < roles.len() {
+            let pos_end = offset
+                .checked_add(Position::LEN)
+                .ok_or(ProgramError::InvalidAccountData)?;
+            let bytes = roles
+                .get(offset..pos_end)
+                .ok_or(ProgramError::InvalidAccountData)?;
+            // Position contains only integer fields; do not form a reference at an untrusted boundary.
+            let position = unsafe { (bytes.as_ptr() as *const Position).read_unaligned() };
             let boundary = position.boundary() as usize;
-            if boundary < offset || boundary > roles_len {
+            if boundary < pos_end || boundary > roles.len() {
                 return Err(ProgramError::InvalidAccountData);
             }
-            cursor = boundary;
+            if position.id() == id {
+                return Ok(Some(offset));
+            }
+            offset = boundary;
         }
-        if let Some(offset) = found_offset {
-            let (position, remaning) =
-                unsafe { roles[offset..].split_at_mut_unchecked(Position::LEN) };
-            let position = unsafe { Position::load_unchecked(position)? };
-            let authority_length = position.authority_length() as usize;
-            let (authority, actions) = unsafe { remaning.split_at_mut_unchecked(authority_length) };
-
-            let auth: &mut dyn AuthorityInfo = match position.authority_type()? {
-                AuthorityType::Ed25519 => unsafe {
-                    ED25519Authority::load_mut_unchecked(authority)?
-                },
-                AuthorityType::Ed25519Session => unsafe {
-                    Ed25519SessionAuthority::load_mut_unchecked(authority)?
-                },
-                AuthorityType::Secp256k1 => unsafe {
-                    Secp256k1Authority::load_mut_unchecked(authority)?
-                },
-                AuthorityType::Secp256k1Session => unsafe {
-                    Secp256k1SessionAuthority::load_mut_unchecked(authority)?
-                },
-                AuthorityType::Secp256r1 => unsafe {
-                    Secp256r1Authority::load_mut_unchecked(authority)?
-                },
-                AuthorityType::Secp256r1Session => unsafe {
-                    Secp256r1SessionAuthority::load_mut_unchecked(authority)?
-                },
-                AuthorityType::ProgramExec => unsafe {
-                    ProgramExecAuthority::load_mut_unchecked(authority)?
-                },
-                AuthorityType::ProgramExecSession => unsafe {
-                    ProgramExecSessionAuthority::load_mut_unchecked(authority)?
-                },
-                _ => return Err(ProgramError::InvalidAccountData),
-            };
-
-            let action_data_end =
-                position.boundary() as usize - (offset + Position::LEN + authority_length);
-            let (actions, _rest) = unsafe { actions.split_at_mut_unchecked(action_data_end) };
-            let role = RoleMut {
-                position,
-                authority: auth,
-                num_actions: position.num_actions() as u8,
-                actions,
-            };
-            return Ok(Some(role));
-        }
-
         Ok(None)
+    }
+
+    /// Loads a role at a validated position offset without walking preceding roles again.
+    #[inline(always)]
+    pub fn get_mut_role_at(offset: usize, roles: &mut [u8]) -> Result<RoleMut<'_>, ProgramError> {
+        if (roles.as_ptr() as usize).wrapping_add(offset) & (core::mem::align_of::<Position>() - 1)
+            != 0
+        {
+            return Err(ProgramError::InvalidAccountData);
+        }
+        let bytes = roles
+            .get_mut(offset..)
+            .ok_or(ProgramError::InvalidAccountData)?;
+        if bytes.len() < Position::LEN {
+            return Err(ProgramError::InvalidAccountData);
+        }
+        let (position, remaning) = bytes.split_at_mut(Position::LEN);
+        let position = unsafe { Position::load_unchecked(position)? };
+        let authority_length = position.authority_length() as usize;
+        let boundary = position.boundary() as usize;
+        let authority_type = position.authority_type()?;
+        if boundary < offset + Position::LEN + authority_length
+            || boundary - offset - Position::LEN > remaning.len()
+            || authority_length != crate::authority::authority_type_to_length(&authority_type)?
+        {
+            return Err(ProgramError::InvalidAccountData);
+        }
+        let (authority, actions) = remaning.split_at_mut(authority_length);
+
+        let auth: &mut dyn AuthorityInfo = match position.authority_type()? {
+            AuthorityType::Ed25519 => unsafe { ED25519Authority::load_mut_unchecked(authority)? },
+            AuthorityType::Ed25519Session => unsafe {
+                Ed25519SessionAuthority::load_mut_unchecked(authority)?
+            },
+            AuthorityType::Secp256k1 => unsafe {
+                Secp256k1Authority::load_mut_unchecked(authority)?
+            },
+            AuthorityType::Secp256k1Session => unsafe {
+                Secp256k1SessionAuthority::load_mut_unchecked(authority)?
+            },
+            AuthorityType::Secp256r1 => unsafe {
+                Secp256r1Authority::load_mut_unchecked(authority)?
+            },
+            AuthorityType::Secp256r1Session => unsafe {
+                Secp256r1SessionAuthority::load_mut_unchecked(authority)?
+            },
+            AuthorityType::ProgramExec => unsafe {
+                ProgramExecAuthority::load_mut_unchecked(authority)?
+            },
+            AuthorityType::ProgramExecSession => unsafe {
+                ProgramExecSessionAuthority::load_mut_unchecked(authority)?
+            },
+            _ => return Err(ProgramError::InvalidAccountData),
+        };
+
+        let action_data_end =
+            position.boundary() as usize - (offset + Position::LEN + authority_length);
+        let (actions, _rest) = unsafe { actions.split_at_mut_unchecked(action_data_end) };
+        let role = RoleMut {
+            position,
+            authority: auth,
+            num_actions: position.num_actions() as u8,
+            actions,
+        };
+        Ok(role)
     }
 }
 
@@ -721,6 +791,15 @@ impl<'a> SwigWithRoles<'a> {
 
     /// Looks up a role ID by authority data.
     pub fn lookup_role_id(&'a self, authority_data: &'a [u8]) -> Result<Option<u32>, ProgramError> {
+        self.lookup_role_id_with_type(authority_data, None)
+    }
+
+    /// Finds the first matching role in the requested authority family.
+    pub fn lookup_role_id_with_type(
+        &self,
+        authority_data: &[u8],
+        requested: Option<AuthorityType>,
+    ) -> Result<Option<u32>, ProgramError> {
         let mut cursor = 0;
 
         for _i in 0..self.state.roles {
@@ -777,7 +856,10 @@ impl<'a> SwigWithRoles<'a> {
 
             // Check if this authority matches the provided data
             // The match_data method requires data of the correct length
-            if authority_data.len() >= 32 && authority.match_data(authority_data) {
+            if requested.map_or(true, |kind| kind == auth_type)
+                && authority_data.len() >= 32
+                && authority.match_data(authority_data)
+            {
                 return Ok(Some(position.id()));
             }
 

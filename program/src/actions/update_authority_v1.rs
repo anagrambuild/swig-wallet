@@ -6,17 +6,20 @@ use pinocchio::{
     account_info::AccountInfo,
     msg,
     program_error::ProgramError,
-    sysvars::{clock::Clock, rent::Rent, Sysvar},
+    sysvars::{rent::Rent, Sysvar},
     ProgramResult,
 };
 use pinocchio_system::instructions::Transfer;
 use swig_assertions::{check_bytes_match, check_self_owned};
 use swig_state::{
-    action::{all::All, manage_authority::ManageAuthority, Action, ActionLoader},
+    action::{
+        all::All, manage_authority::ManageAuthority,
+        manage_authorization_locks::ManageAuthorizationLocks, Action, ActionLoader,
+    },
     authority::{authority_type_to_length, AuthorityType},
     role::Position,
     swig::Swig,
-    tail::{active_sub_account_count, rent_claimer, SavedTail},
+    tail::{active_sub_account_count, authorization_locks, rent_claimer, SavedTail},
     Discriminator, IntoBytes, SwigAuthenticateError, SwigStateError, Transmutable, TransmutableMut,
 };
 
@@ -26,7 +29,7 @@ use crate::{
         accounts::{Context, UpdateAuthorityV1Accounts},
         SwigInstruction,
     },
-    util::{ensure_admin_remains, reject_root_recovery_grants},
+    util::{ensure_admin_remains, reject_root_recovery_grants, requested_lock_duration},
 };
 
 /// Calculates the actual number of actions in the provided actions data.
@@ -417,6 +420,13 @@ fn perform_add_actions_operation(
     authority_to_update_id: u32,
     sub_account_counter: u32,
 ) -> Result<i64, ProgramError> {
+    // Only the appended actions may not duplicate a keyed spend limit; roles
+    // created before that rule keep any duplicates they already hold.
+    ActionLoader::validate_added_limit_duplicates(
+        &swig_roles[actions_offset..actions_offset + current_actions_size],
+        new_actions,
+    )?;
+
     // For add operation, we need to append new actions to existing ones
     let mut combined_actions = Vec::new();
 
@@ -519,11 +529,17 @@ pub(crate) fn append_actions_to_role(
 
     if size_diff > 0 {
         let new_size = (account_len as i64 + size_diff) as usize;
+        // Align role storage only; padding the typed tail makes it invalid.
+        let roles_size = new_size
+            .checked_sub(saved_tail.len())
+            .ok_or(ProgramError::InvalidAccountData)?;
         let aligned_size =
-            core::alloc::Layout::from_size_align(new_size, core::mem::size_of::<u64>())
+            core::alloc::Layout::from_size_align(roles_size, core::mem::size_of::<u64>())
                 .map_err(|_| SwigError::InvalidAlignment)?
                 .pad_to_align()
-                .size();
+                .size()
+                .checked_add(saved_tail.len())
+                .ok_or(ProgramError::InvalidAccountData)?;
 
         let previous_len = account_len;
         swig_account.realloc(aligned_size, false)?;
@@ -752,30 +768,19 @@ pub fn update_authority_v1(
         let roles_len = swig_roles.len();
 
         // Get and validate acting role.
-        let acting_role = Swig::get_mut_role(update_authority_v1.args.acting_role_id, swig_roles)?;
+
+        let acting_role = swig_state::authority::counter::authenticate_role(
+            swig_roles,
+            update_authority_v1.args.acting_role_id,
+            all_accounts,
+            update_authority_v1.authority_payload,
+            update_authority_v1.data_payload,
+            false,
+        )?;
         if acting_role.is_none() {
             return Err(SwigError::InvalidAuthorityNotFoundByRoleId.into());
         }
-        let acting_role = acting_role.unwrap();
-
-        // Authenticate the caller.
-        let clock = Clock::get()?;
-        let slot = clock.slot;
-        if acting_role.authority.session_based() {
-            acting_role.authority.authenticate_session(
-                all_accounts,
-                update_authority_v1.authority_payload,
-                update_authority_v1.data_payload,
-                slot,
-            )?;
-        } else {
-            acting_role.authority.authenticate(
-                all_accounts,
-                update_authority_v1.authority_payload,
-                update_authority_v1.data_payload,
-                slot,
-            )?;
-        }
+        let (acting_role, slot) = acting_role.unwrap();
 
         // Check permissions - same as add/remove authority.
         let all = acting_role.get_action::<All>(&[])?;
@@ -789,6 +794,53 @@ pub fn update_authority_v1(
             && update_authority_v1.args.acting_role_id != 0
         {
             return Err(SwigAuthenticateError::PermissionDeniedCannotUpdateRootAuthority.into());
+        }
+
+        // A role may not set or change its own lock duration bound, so a lock
+        // holder cannot extend how long it may pin funds and itself. The root
+        // is exempt because no other role may manage it. Dropping the action
+        // is always allowed.
+        if update_authority_v1.args.authority_to_update_id
+            == update_authority_v1.args.acting_role_id
+            && update_authority_v1.args.acting_role_id != 0
+            && matches!(
+                operation,
+                AuthorityUpdateOperation::ReplaceAll | AuthorityUpdateOperation::AddActions
+            )
+        {
+            if let Some(requested) =
+                requested_lock_duration(update_authority_v1.get_actions_data()?)?
+            {
+                let current = acting_role
+                    .get_action::<ManageAuthorizationLocks>(&[])?
+                    .map(|manage| manage.max_duration_slots);
+                if current != Some(requested) {
+                    return Err(SwigError::AuthorizationLockDurationSelfUpdate.into());
+                }
+            }
+        }
+
+        // A role holding an active authorization lock must keep the permissions
+        // and signer it needs to capture the reservation. Stripping only its
+        // ManageAuthorizationLocks action is allowed, so a delegate cannot make
+        // itself irrevocable by continually renewing locks; existing locks
+        // still run to expiry and the creator can still release them.
+        let revokes_only_lock_permission =
+            matches!(operation, AuthorityUpdateOperation::RemoveActionsByType)
+                && update_authority_v1.get_remove_types()?
+                    == [swig_state::action::Permission::ManageAuthorizationLocks as u8];
+        if update_authority_v1.args.authority_to_update_id
+            != update_authority_v1.args.acting_role_id
+            && !revokes_only_lock_permission
+            // `SavedTail::take` above validated the tail.
+            && authorization_locks::role_lock_state(
+                parts.tail,
+                update_authority_v1.args.authority_to_update_id,
+                slot,
+            )?
+            .1
+        {
+            return Err(SwigError::AuthorizationLockActive.into());
         }
 
         // Verify the authority to update exists and calculate offsets.
@@ -865,6 +917,7 @@ pub fn update_authority_v1(
             crate::util::rent::refund_destination(
                 rent_claimer::read_strict(parts.tail)?,
                 ctx.accounts.swig,
+                crate::util::rent::WalletAddress::Derive,
                 ctx.accounts.payer,
                 all_accounts,
             )?
@@ -897,11 +950,17 @@ pub fn update_authority_v1(
     // Handle account reallocation if size changed (before operations)
     if prealloc_size_diff > 0 {
         let new_size = (account_len as i64 + prealloc_size_diff) as usize;
+        // Align role storage only; padding the typed tail makes it invalid.
+        let roles_size = new_size
+            .checked_sub(saved_tail.len())
+            .ok_or(ProgramError::InvalidAccountData)?;
         let aligned_size =
-            core::alloc::Layout::from_size_align(new_size, core::mem::size_of::<u64>())
+            core::alloc::Layout::from_size_align(roles_size, core::mem::size_of::<u64>())
                 .map_err(|_| SwigError::InvalidAlignment)?
                 .pad_to_align()
-                .size();
+                .size()
+                .checked_add(saved_tail.len())
+                .ok_or(ProgramError::InvalidAccountData)?;
 
         let previous_len = account_len;
         ctx.accounts.swig.realloc(aligned_size, false)?;
@@ -940,6 +999,7 @@ pub fn update_authority_v1(
     let size_diff = match operation {
         AuthorityUpdateOperation::ReplaceAll => {
             let new_actions = update_authority_v1.get_actions_data()?;
+            ActionLoader::validate_destination_limit_duplicates(new_actions)?;
             perform_replace_all_operation(
                 swig_roles,
                 current_roles_len,
@@ -1004,21 +1064,26 @@ pub fn update_authority_v1(
 
     if size_diff < 0 {
         let new_size = (account_len as i64 + size_diff) as usize;
+        // Align role storage only; padding the typed tail makes it invalid.
+        let roles_size = new_size
+            .checked_sub(saved_tail.len())
+            .ok_or(ProgramError::InvalidAccountData)?;
         let aligned_size =
-            core::alloc::Layout::from_size_align(new_size, core::mem::size_of::<u64>())
+            core::alloc::Layout::from_size_align(roles_size, core::mem::size_of::<u64>())
                 .map_err(|_| SwigError::InvalidAlignment)?
                 .pad_to_align()
-                .size();
+                .size()
+                .checked_add(saved_tail.len())
+                .ok_or(ProgramError::InvalidAccountData)?;
 
         ctx.accounts.swig.resize(aligned_size)?;
 
         let rent = Rent::get()?;
-        let cost = rent.minimum_balance(aligned_size);
+        let cost = crate::util::rent::minimum_balance(&rent, aligned_size);
         let current_lamports = unsafe { *ctx.accounts.swig.borrow_lamports_unchecked() };
 
         // Refund only the reserve released by shrinking, preserving wallet SOL.
-        let additional_cost = rent
-            .minimum_balance(account_len)
+        let additional_cost = crate::util::rent::minimum_balance(&rent, account_len)
             .saturating_sub(cost)
             .min(current_lamports.saturating_sub(cost));
 

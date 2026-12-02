@@ -25,13 +25,21 @@
 //! no changes to `swig.rs`.
 
 pub mod active_sub_account_count;
+pub mod authorization_locks;
+pub mod config_seed_prefix;
 pub mod rent_claimer;
 
-use crate::SwigStateError;
 use core::convert::TryInto;
+
 use pinocchio::program_error::ProgramError;
 
-/// Length of every tail entry header: `[kind][version][value_len:u16][reserved:u8;4]`.
+extern crate alloc;
+use alloc::vec::Vec;
+
+use crate::SwigStateError;
+
+/// Length of every tail entry header:
+/// `[kind][version][value_len:u16][reserved:u8;4]`.
 pub const TAIL_HEADER_LEN: usize = 8;
 
 /// Structured view of the 8-byte header common to each tail entry.
@@ -80,11 +88,18 @@ pub enum TailReadError {
     LengthOverflow,
     InvalidKind { expected: u8, found: u8 },
     InvalidValueLen { expected: usize, found: usize },
+    InvalidSeedPrefixLength(usize),
+    InvalidSeedPrefix,
 }
 
 impl From<TailReadError> for ProgramError {
-    fn from(_: TailReadError) -> Self {
-        SwigStateError::InvalidRentClaimerLayout.into()
+    fn from(error: TailReadError) -> Self {
+        match error {
+            TailReadError::InvalidSeedPrefixLength(_) | TailReadError::InvalidSeedPrefix => {
+                SwigStateError::InvalidSeedPrefix.into()
+            },
+            _ => SwigStateError::InvalidRentClaimerLayout.into(),
+        }
     }
 }
 
@@ -124,7 +139,9 @@ pub struct UnknownTailEntry<'a> {
 /// A parsed tail entry, dispatching to known concrete types.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AnyTailEntry<'a> {
+    ConfigSeedPrefix(config_seed_prefix::ConfigSeedPrefixEntry<'a>),
     ActiveSubAccountCount(active_sub_account_count::ActiveSubAccountCountEntry<'a>),
+    AuthorizationLocks(authorization_locks::AuthorizationLocksEntry<'a>),
     RentClaimer(rent_claimer::RentClaimerEntry<'a>),
     Unknown(UnknownTailEntry<'a>),
 }
@@ -132,18 +149,27 @@ pub enum AnyTailEntry<'a> {
 impl<'a> AnyTailEntry<'a> {
     /// Reads the first entry from `buf`.
     pub fn read(buf: &'a [u8]) -> Result<(Self, usize), TailReadError> {
-        let header = TailHeader::parse(buf)?;
-        match TailKind::from_u8(header.kind) {
+        match buf.first().copied().and_then(TailKind::from_u8) {
+            Some(TailKind::ConfigSeedPrefix) => {
+                let (entry, consumed) = config_seed_prefix::ConfigSeedPrefixEntry::read(buf)
+                    .map_err(|_| TailReadError::InvalidSeedPrefix)?;
+                Ok((Self::ConfigSeedPrefix(entry), consumed))
+            },
             Some(TailKind::ActiveSubAccountCount) => {
                 let (entry, consumed) =
                     active_sub_account_count::ActiveSubAccountCountEntry::read(buf)?;
                 Ok((Self::ActiveSubAccountCount(entry), consumed))
+            },
+            Some(TailKind::AuthorizationLocks) => {
+                let (entry, consumed) = authorization_locks::AuthorizationLocksEntry::read(buf)?;
+                Ok((Self::AuthorizationLocks(entry), consumed))
             },
             Some(TailKind::RentClaimer) => {
                 let (entry, consumed) = rent_claimer::RentClaimerEntry::read(buf)?;
                 Ok((Self::RentClaimer(entry), consumed))
             },
             None => {
+                let header = TailHeader::parse(buf)?;
                 let end = header.total_len()?;
                 if buf.len() < end {
                     return Err(TailReadError::TooShort);
@@ -200,16 +226,22 @@ pub enum TailKind {
     RentClaimer = 1,
     /// Number of live V1 and V2 sub-accounts.
     ActiveSubAccountCount = 2,
+    /// Authorization locks ([`authorization_locks`]).
+    AuthorizationLocks = 3,
+    /// Immutable first seed of the config PDA.
+    ConfigSeedPrefix = 4,
 }
 
 impl TailKind {
     /// Parses a kind byte, or `None` for an unknown kind.
     pub fn from_u8(value: u8) -> Option<Self> {
         match value {
+            x if x == TailKind::ConfigSeedPrefix as u8 => Some(TailKind::ConfigSeedPrefix),
             x if x == TailKind::RentClaimer as u8 => Some(TailKind::RentClaimer),
             x if x == TailKind::ActiveSubAccountCount as u8 => {
                 Some(TailKind::ActiveSubAccountCount)
             },
+            x if x == TailKind::AuthorizationLocks as u8 => Some(TailKind::AuthorizationLocks),
             _ => None,
         }
     }
@@ -219,18 +251,32 @@ impl TailKind {
     }
 }
 
-/// The largest tail any current tail type can produce. Used to allocate a scratch buffer for realloc handlers.
-pub const MAX_TAIL_LEN: usize = rent_claimer::ENTRY_LEN + active_sub_account_count::ENTRY_LEN;
+/// The largest tail any current tail type can produce.
+pub const MAX_TAIL_LEN: usize = rent_claimer::ENTRY_LEN
+    + active_sub_account_count::ENTRY_LEN
+    + authorization_locks::MAX_ENTRY_LEN
+    + config_seed_prefix::MAX_ENTRY_LEN;
 
 /// Validates the complete tail. Each known kind may occur at most once;
 /// unknown kinds, malformed versions, and non-zero reserved bytes fail closed.
 pub fn validate_strict(mut tail_data: &[u8]) -> Result<(), ProgramError> {
     let mut seen_rent_claimer = false;
     let mut seen_active_count = false;
+    let mut seen_authorization_locks = false;
+    let mut seen_config_prefix = false;
 
     while !tail_data.is_empty() {
         let (entry, consumed) = AnyTailEntry::read(tail_data)?;
         match entry {
+            AnyTailEntry::ConfigSeedPrefix(entry) => {
+                if seen_config_prefix
+                    || entry.header.version != config_seed_prefix::VERSION
+                    || entry.header.payload != [0u8; 4]
+                {
+                    return Err(SwigStateError::InvalidSeedPrefix.into());
+                }
+                seen_config_prefix = true;
+            },
             AnyTailEntry::RentClaimer(entry) => {
                 if seen_rent_claimer
                     || entry.header.version != rent_claimer::VERSION
@@ -250,6 +296,13 @@ pub fn validate_strict(mut tail_data: &[u8]) -> Result<(), ProgramError> {
                 }
                 seen_active_count = true;
             },
+            AnyTailEntry::AuthorizationLocks(entry) => {
+                if seen_authorization_locks {
+                    return Err(SwigStateError::InvalidAuthorizationLockLayout.into());
+                }
+                entry.validate()?;
+                seen_authorization_locks = true;
+            },
             AnyTailEntry::Unknown(_) => {
                 return Err(SwigStateError::InvalidRentClaimerLayout.into());
             },
@@ -259,45 +312,51 @@ pub fn validate_strict(mut tail_data: &[u8]) -> Result<(), ProgramError> {
     Ok(())
 }
 
-/// A stack copy of the account tail, captured before a roles realloc so it can
-/// be restored afterwards. Used to store the tail before and after a roles realloc.
+/// A heap copy of the account tail, captured before a roles realloc so it can
+/// be restored afterwards. Authorization locks make the tail too large to keep
+/// on the SBF stack.
 pub struct SavedTail {
-    bytes: [u8; MAX_TAIL_LEN],
-    len: usize, // actual length of the tail
+    bytes: Vec<u8>,
 }
 
 impl SavedTail {
-    /// Copies the tail (the bytes after `roles_end`) onto the stack.
+    /// Copies the tail (the bytes after `roles_end`) onto the heap.
     pub fn take(tail_data: &[u8]) -> Result<Self, ProgramError> {
         validate_strict(tail_data)?;
-        let len = tail_data.len();
-        let mut bytes = [0u8; MAX_TAIL_LEN];
-        bytes[..len].copy_from_slice(tail_data);
-        Ok(Self { bytes, len })
+        Ok(Self {
+            bytes: tail_data.to_vec(),
+        })
+    }
+
+    /// Drops every authorization lock of `role_id` from the captured tail in
+    /// place ([`authorization_locks::prune_role_locks`]) and returns how many
+    /// bytes it shrank by.
+    pub fn prune_role_locks(&mut self, role_id: u32) -> Result<usize, ProgramError> {
+        authorization_locks::prune_role_locks(&mut self.bytes, role_id)
     }
 
     /// Length of the captured tail (`0` when the wallet has no tail).
     pub fn len(&self) -> usize {
-        self.len
+        self.bytes.len()
     }
 
     /// Whether no tail was captured.
     pub fn is_empty(&self) -> bool {
-        self.len == 0
+        self.bytes.is_empty()
     }
 
     /// Writes the saved tail at `offset`.
     pub fn restore_at(&self, account_data: &mut [u8], offset: usize) -> Result<(), ProgramError> {
-        if self.len == 0 {
+        if self.bytes.is_empty() {
             return Ok(()); // no-op when there was no tail
         }
         let end = offset
-            .checked_add(self.len)
+            .checked_add(self.bytes.len())
             .ok_or(ProgramError::InvalidAccountData)?;
         if end > account_data.len() {
             return Err(ProgramError::InvalidAccountData);
         }
-        account_data[offset..end].copy_from_slice(&self.bytes[..self.len]); // write the tail back
+        account_data[offset..end].copy_from_slice(&self.bytes); // write the tail back
         Ok(())
     }
 
@@ -305,7 +364,7 @@ impl SavedTail {
     pub fn restore(&self, account_data: &mut [u8]) -> Result<(), ProgramError> {
         let offset = account_data
             .len()
-            .checked_sub(self.len)
+            .checked_sub(self.bytes.len())
             .ok_or(ProgramError::InvalidAccountData)?;
         self.restore_at(account_data, offset)
     }
@@ -372,9 +431,9 @@ mod tests {
             [count_entry.as_slice(), rent_entry.as_slice()].concat(),
         ] {
             let saved = SavedTail::take(&tail).expect("both known entries are valid");
-            assert_eq!(saved.len(), MAX_TAIL_LEN);
+            assert_eq!(saved.len(), tail.len());
 
-            let mut account = vec![0u8; 8 + MAX_TAIL_LEN];
+            let mut account = vec![0u8; 8 + tail.len()];
             saved.restore(&mut account).expect("restore");
             assert_eq!(&account[8..], tail.as_slice());
         }
