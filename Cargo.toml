@@ -10,6 +10,7 @@ members = [
   "no-padding",
   "cli",
   "test-program-authority",
+  "slippage-oracle",
 ]
 
 [workspace.package]
