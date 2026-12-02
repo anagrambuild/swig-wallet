@@ -318,7 +318,8 @@ pub enum Command {
         authority_kp: Option<String>,
         #[arg(long = "swig-id")]
         id: String,
-        /// Include expired and fully captured locks that have not been pruned yet
+        /// Include expired and fully captured locks that have not been pruned
+        /// yet
         #[arg(long)]
         all: bool,
     },
@@ -677,7 +678,7 @@ fn get_permissions_interactive() -> Result<Vec<Permission>> {
                     .interact()?;
 
                 let (limit, window) = if has_limit {
-                    let limit: u64 = Input::with_theme(&ColorfulTheme::default())
+                    let limit: u128 = Input::with_theme(&ColorfulTheme::default())
                         .with_prompt("Enter transfer limit amount")
                         .interact_text()?;
 
@@ -889,3 +890,7 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+#[path = "../tests/unit/wide_scope_json.rs"]
+mod wide_scope_json;

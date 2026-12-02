@@ -92,12 +92,6 @@ jobs:
           mkdir -p target/nextest/reports
           cp target/nextest/ci/output.xml target/nextest/reports/program-scope-tests.xml
       
-      - name: Run Rust SDK Tests with nextest
-        run: |
-          cargo nextest run --config-file nextest.toml --profile ci --all --workspace --no-fail-fast --exclude test-program-authority --features=rust_sdk_test,program_scope_test
-          mkdir -p target/nextest/reports
-          cp target/nextest/ci/output.xml target/nextest/reports/rust-sdk-tests.xml
-
       # Stake tests are gated behind the `stake_tests` feature and talk to a real
       # validator over RPC, so they need both the feature flag and a running
       # validator. Without this step they are silently compiled out.

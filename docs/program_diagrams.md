@@ -30,10 +30,13 @@ swig-wallet/
 ├── assertions/            On-chain assertion macros and validation helpers
 ├── no-padding/            Proc-macro: ensures #[repr(C)] structs have no padding
 ├── interface/             Client-side instruction builders (CreateInstruction, etc.)
-├── rust-sdk/              High-level Rust SDK (SwigWallet, SwigInstructionBuilder)
 ├── cli/                   CLI application for wallet management
 └── test-program-authority/  Test helper program for ProgramExec authority testing
 ```
+
+The CLI consumes `swig-sdk` from
+[swig-protocol-sdk/solana/rust/sdk](https://github.com/anagrambuild/swig-protocol-sdk/tree/main/solana/rust/sdk).
+SDK implementation and tests live in that repository.
 
 ### Dependency Hierarchy
 
@@ -43,7 +46,7 @@ swig-wallet/
                     └──────┬───────┘
                            │
                     ┌──────▼───────┐
-                    │   rust-sdk   │
+                    │ Protocol SDK │
                     └──┬───────┬───┘
                        │       │
               ┌────────▼──┐  ┌─▼──────────┐

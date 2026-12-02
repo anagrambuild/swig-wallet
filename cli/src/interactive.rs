@@ -1040,7 +1040,7 @@ pub fn get_permissions_interactive() -> Result<Vec<Permission>> {
                     .interact()?;
 
                 let (limit, window) = if has_limit {
-                    let limit: u64 = Input::with_theme(&ColorfulTheme::default())
+                    let limit: u128 = Input::with_theme(&ColorfulTheme::default())
                         .with_prompt("Enter transfer limit amount")
                         .interact_text()?;
 

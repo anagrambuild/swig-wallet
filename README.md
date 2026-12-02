@@ -71,7 +71,7 @@ Each key type also has a session variant for short lived, delegated access. Keys
 | `instructions` | `swig-compact-instructions` | Compact instruction encoding |
 | `assertions` | `swig-assertions` | Assertion helpers used by the program |
 | `no-padding` | `no-padding` | Derive macro for padding free structs |
-| `rust-sdk` | `swig-sdk` | Rust SDK for building and sending Swig transactions |
+| [Protocol SDK](https://github.com/anagrambuild/swig-protocol-sdk/tree/main/solana/rust/sdk) | `swig-sdk` | Rust SDK maintained in the protocol SDK repository |
 | `cli` | `swig-cli` | Command line tool for managing Swig wallets |
 | `docs` | | Rust SDK guides and program diagrams |
 | `audits` | | Published security assessments |
@@ -147,7 +147,7 @@ Server-side SDKs for the hosted Swig API, maintained in [swig-developer-sdk](htt
 SDKs for interacting directly with the onchain Swig protocol.
 
 - **[TypeScript Protocol SDK](https://github.com/anagrambuild/swig-ts)** for TypeScript and JavaScript applications.
-- **[Rust Protocol SDK](docs/rust-sdk/rust-sdk.md)** in this repo, for Rust services and tooling.
+- **[Rust Protocol SDK](https://github.com/anagrambuild/swig-protocol-sdk/tree/main/solana/rust/sdk)** for Rust services and tooling. Implement and test SDK changes in that repository; this repository owns the program, shared interface/state crates, and CLI consumer.
 
 Visit [onswig.com](https://onswig.com) to learn more, or reach out to talk about integrating smart wallets.
 
