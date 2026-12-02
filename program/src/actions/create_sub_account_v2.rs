@@ -146,6 +146,13 @@ pub fn create_sub_account_v2(
         // before the split, which needs the buffer mutably.
         crate::require_swig_v2(swig_account_data)?;
         let parts = Swig::split_parts_mut(swig_account_data)?;
+        if let Some(recipient) = swig_state::tail::rent_claimer::read_strict(parts.tail)? {
+            if recipient == ctx.accounts.sub_account.key()
+                || recipient == ctx.accounts.sub_account_state.key()
+            {
+                return Err(SwigError::InvalidRentClaimerValue.into());
+            }
+        }
         let swig = parts.state;
         let swig_roles = parts.roles;
 

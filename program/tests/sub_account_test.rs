@@ -1946,3 +1946,25 @@ fn test_all_and_sub_account_permission_can_create_sub_account() {
         minimum_balance
     );
 }
+
+#[test]
+fn creation_rejects_v1_child_as_configured_rent_recipient() {
+    let mut context = setup_test_context().unwrap();
+    let (swig, root, delegate, id) = setup_test_with_sub_account_authority(&mut context).unwrap();
+    let child =
+        Pubkey::find_program_address(&sub_account_seeds(&id, &1u32.to_le_bytes()), &program_id()).0;
+    set_rent_claimer_with_ed25519(&mut context, &swig, &root, 0, child).unwrap();
+    let before = [swig, child].map(|key| context.svm.get_account(&key));
+    let err = create_sub_account(&mut context, &swig, &delegate, 1, id).unwrap_err();
+    assert!(
+        format!("{err:?}").contains(&format!(
+            "Custom({})",
+            swig::error::SwigError::InvalidRentClaimerValue as u32
+        )),
+        "{err:?}"
+    );
+    assert_eq!(
+        [swig, child].map(|key| context.svm.get_account(&key)),
+        before
+    );
+}

@@ -212,6 +212,8 @@ pub enum SwigError {
     AuthorizationLockViolated,
     /// A role may not set or change its own maximum lock duration
     AuthorizationLockDurationSelfUpdate,
+    /// Run ValidateRentClaimerV1 before setting a recipient with a large child history.
+    RentClaimerValidationIncomplete,
 }
 
 /// Implements conversion from SwigError to ProgramError.

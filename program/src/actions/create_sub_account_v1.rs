@@ -158,6 +158,11 @@ pub fn create_sub_account_v1(
             return Err(SwigError::InvalidSwigAccountDiscriminator.into());
         }
         let parts = Swig::split_parts_mut(swig_account_data)?;
+        if let Some(recipient) = swig_state::tail::rent_claimer::read_strict(parts.tail)? {
+            if recipient == ctx.accounts.sub_account.key() {
+                return Err(SwigError::InvalidRentClaimerValue.into());
+            }
+        }
 
         let (role, _) = swig_state::authority::counter::authenticate_role(
             parts.roles,

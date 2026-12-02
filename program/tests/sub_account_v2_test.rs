@@ -933,8 +933,17 @@ fn test_close_sub_account_v2_rejects_rent_destination_aliasing_source() {
     let (swig_key, root, creator, id) = setup_v2(&mut context).unwrap();
     let (state_pda, _) = v2_state_pda(&id, 0);
     let (asset_pda, _) = v2_asset_pda(&id, 0);
-    set_rent_claimer_with_ed25519(&mut context, &swig_key, &root, 0, asset_pda).unwrap();
     create_v2(&mut context, &swig_key, &creator, &id, 0).unwrap();
+    // Historical state can predate both setter and creation guards. Close must
+    // reject this alias independently of either construction boundary.
+    let mut historical = context.svm.get_account(&swig_key).unwrap();
+    historical
+        .data
+        .extend_from_slice(&swig_state::tail::rent_claimer::entry(
+            &asset_pda.to_bytes(),
+        ));
+    historical.lamports = Rent::default().minimum_balance(historical.data.len());
+    context.svm.set_account(swig_key, historical).unwrap();
     let disable = ToggleSubAccountV2Instruction::new_with_ed25519_authority(
         swig_key,
         creator.pubkey(),
@@ -1774,4 +1783,252 @@ fn v2_runtime_rejects_legacy_and_malformed_child_state() {
     send_admin(&mut context, &root, close).unwrap();
     assert!(context.svm.get_account(&state).is_none());
     assert_eq!(decode_active_count(&context, &swig), 0);
+}
+
+#[test]
+fn creation_rejects_v2_child_addresses_as_configured_rent_recipient() {
+    for state_recipient in [false, true] {
+        let mut context = setup_test_context().unwrap();
+        let (swig, root, creator, id) = setup_v2(&mut context).unwrap();
+        let state = v2_state_pda(&id, 0).0;
+        let child = v2_asset_pda(&id, 0).0;
+        let recipient = if state_recipient { state } else { child };
+        set_rent_claimer_with_ed25519(&mut context, &swig, &root, 0, recipient).unwrap();
+        let before = [swig, state, child].map(|key| context.svm.get_account(&key));
+        let err = create_v2(&mut context, &swig, &creator, &id, 0).unwrap_err();
+        assert!(
+            format!("{err:?}").contains(&format!(
+                "Custom({})",
+                swig::error::SwigError::InvalidRentClaimerValue as u32
+            )),
+            "{err:?}"
+        );
+        assert_eq!(
+            [swig, state, child].map(|key| context.svm.get_account(&key)),
+            before
+        );
+    }
+}
+
+#[test]
+fn setter_rejects_existing_v2_children_after_creator_role_removal() {
+    for state_recipient in [false, true] {
+        for target_id in [0, 1, 2] {
+            let mut context = setup_test_context().unwrap();
+            let (swig, root, creator, id) = setup_v2(&mut context).unwrap();
+            for child_id in 0..3 {
+                create_v2(&mut context, &swig, &creator, &id, child_id).unwrap();
+            }
+            remove_authority_with_ed25519_root(&mut context, &swig, &root, CREATOR_ROLE_ID)
+                .unwrap();
+            let state = v2_state_pda(&id, target_id).0;
+            let asset = v2_asset_pda(&id, target_id).0;
+            let recipient = if state_recipient { state } else { asset };
+            let before = [swig, state, asset].map(|address| context.svm.get_account(&address));
+            let ix = swig_interface::SetRentClaimerV1Instruction::new_with_ed25519_authority(
+                swig,
+                context.default_payer.pubkey(),
+                root.pubkey(),
+                0,
+                recipient.to_bytes(),
+            )
+            .unwrap();
+            assert_eq!(
+                send_admin(&mut context, &root, ix),
+                Err(TransactionError::InstructionError(
+                    0,
+                    InstructionError::Custom(SwigError::InvalidRentClaimerValue as u32),
+                ))
+            );
+            assert_eq!(
+                before,
+                [swig, state, asset].map(|address| context.svm.get_account(&address))
+            );
+        }
+    }
+}
+
+fn send_rent_candidate(
+    context: &mut SwigTestContext,
+    swig: Pubkey,
+    authority: &Keypair,
+    recipient: Pubkey,
+    validate: bool,
+) -> Result<litesvm::types::TransactionMetadata, litesvm::types::FailedTransactionMetadata> {
+    let ix = if validate {
+        swig_interface::ValidateRentClaimerV1Instruction::new_with_ed25519_authority(
+            swig,
+            context.default_payer.pubkey(),
+            authority.pubkey(),
+            0,
+            recipient.to_bytes(),
+        )
+        .unwrap()
+    } else {
+        swig_interface::SetRentClaimerV1Instruction::new_with_ed25519_authority(
+            swig,
+            context.default_payer.pubkey(),
+            authority.pubkey(),
+            0,
+            recipient.to_bytes(),
+        )
+        .unwrap()
+    };
+    context.svm.expire_blockhash();
+    let message = v0::Message::try_compile(
+        &context.default_payer.pubkey(),
+        &[
+            solana_compute_budget_interface::ComputeBudgetInstruction::set_compute_unit_limit(
+                200_000,
+            ),
+            ix,
+        ],
+        &[],
+        context.svm.latest_blockhash(),
+    )
+    .unwrap();
+    let tx = VersionedTransaction::try_new(
+        VersionedMessage::V0(message),
+        &[&context.default_payer, authority],
+    )
+    .unwrap();
+    context.svm.send_transaction(tx)
+}
+
+fn create_history(
+    context: &mut SwigTestContext,
+    swig: &Pubkey,
+    root: &Keypair,
+    creator: &Keypair,
+    id: &[u8; 32],
+    count: u32,
+) {
+    for child_id in 0..count {
+        create_v2(context, swig, creator, id, child_id).unwrap();
+        if child_id % 16 == 15 {
+            update_authority_replace_with_ed25519_root(
+                context,
+                swig,
+                root,
+                CREATOR_ROLE_ID,
+                vec![ClientAction::SubAccountV2Create(SubAccountV2Create)],
+            )
+            .unwrap();
+        }
+    }
+}
+
+#[test]
+fn setter_compute_for_v2_history() {
+    use swig_state::tail::{rent_claimer, rent_claimer_validation};
+    let mut context = setup_test_context().unwrap();
+    let (swig, root, creator, id) = setup_v2(&mut context).unwrap();
+    create_history(&mut context, &swig, &root, &creator, &id, 256);
+    let (recipient, _) =
+        Pubkey::find_program_address(&[b"rent-recipient"], &Pubkey::new_from_array([77; 32]));
+    let before = context.svm.get_account(&swig).unwrap();
+    let err = send_rent_candidate(&mut context, swig, &root, recipient, false).unwrap_err();
+    assert_eq!(
+        err.err,
+        TransactionError::InstructionError(
+            1,
+            InstructionError::Custom(SwigError::RentClaimerValidationIncomplete as u32)
+        )
+    );
+    assert_eq!(context.svm.get_account(&swig).unwrap(), before);
+    let mut max_units = 0;
+    for batch in 1..=16 {
+        let meta = send_rent_candidate(&mut context, swig, &root, recipient, true).unwrap();
+        max_units = max_units.max(meta.compute_units_consumed);
+        let account = context.svm.get_account(&swig).unwrap();
+        let parts = Swig::split_parts(&account.data).unwrap();
+        let progress = rent_claimer_validation::read(parts.tail).unwrap().unwrap();
+        assert_eq!(progress.recipient, recipient.to_bytes());
+        assert_eq!(progress.next_sub_account_id, batch * 16);
+        assert!(rent_claimer::read_strict(parts.tail).unwrap().is_none());
+    }
+    let before_finalize = context.svm.get_account(&swig).unwrap();
+    let meta = send_rent_candidate(&mut context, swig, &root, recipient, false).unwrap();
+    let after = context.svm.get_account(&swig).unwrap();
+    let parts = Swig::split_parts(&after.data).unwrap();
+    assert_eq!(
+        rent_claimer::read_strict(parts.tail).unwrap(),
+        Some(&recipient.to_bytes())
+    );
+    assert!(rent_claimer_validation::read(parts.tail).unwrap().is_none());
+    assert_eq!(after.data.len(), before_finalize.data.len());
+    assert_eq!(after.lamports, before_finalize.lamports);
+    println!(
+        "F72_256_CHILDREN max_batch_cu={max_units} finalize_cu={}",
+        meta.compute_units_consumed
+    );
+    assert!(max_units < 200_000);
+    for validate in [true, false] {
+        let err = send_rent_candidate(&mut context, swig, &root, Pubkey::new_unique(), validate)
+            .unwrap_err();
+        assert_eq!(
+            err.err,
+            TransactionError::InstructionError(
+                1,
+                InstructionError::Custom(SwigError::RentClaimerAlreadySet as u32)
+            )
+        );
+        assert_eq!(context.svm.get_account(&swig).unwrap(), after);
+    }
+}
+
+#[test]
+fn validation_binds_candidate_and_covers_children_created_between_batches() {
+    use swig_state::tail::rent_claimer_validation;
+    let mut context = setup_test_context().unwrap();
+    let (swig, root, creator, id) = setup_v2(&mut context).unwrap();
+    create_history(&mut context, &swig, &root, &creator, &id, 33);
+    let recipient = Pubkey::new_unique();
+    send_rent_candidate(&mut context, swig, &root, recipient, true).unwrap();
+    let before = context.svm.get_account(&swig).unwrap();
+    // A different candidate cannot reuse the first candidate's cursor.
+    for validate in [true, false] {
+        let child = v2_asset_pda(&id, 0).0;
+        let error = send_rent_candidate(&mut context, swig, &root, child, validate).unwrap_err();
+        let expected = if validate {
+            SwigError::InvalidRentClaimerValue
+        } else {
+            SwigError::RentClaimerValidationIncomplete
+        };
+        assert_eq!(
+            error.err,
+            TransactionError::InstructionError(1, InstructionError::Custom(expected as u32))
+        );
+        assert_eq!(context.svm.get_account(&swig).unwrap(), before);
+    }
+    let next_candidate = v2_asset_pda(&id, 33).0;
+    send_rent_candidate(&mut context, swig, &root, next_candidate, true).unwrap();
+    let account = context.svm.get_account(&swig).unwrap();
+    let progress = rent_claimer_validation::read(Swig::split_parts(&account.data).unwrap().tail)
+        .unwrap()
+        .unwrap();
+    assert_eq!(progress.next_sub_account_id, 16); // restarted, not advanced to 32
+    assert_eq!(progress.recipient, next_candidate.to_bytes());
+    send_rent_candidate(&mut context, swig, &root, next_candidate, true).unwrap();
+    create_v2(&mut context, &swig, &creator, &id, 33).unwrap();
+    // Role removal relocates the progress tail, and cannot hide live V2 children.
+    remove_authority_with_ed25519_root(&mut context, &swig, &root, CREATOR_ROLE_ID).unwrap();
+    let before = context.svm.get_account(&swig).unwrap();
+    for validate in [true, false] {
+        let error =
+            send_rent_candidate(&mut context, swig, &root, next_candidate, validate).unwrap_err();
+        assert_eq!(
+            error.err,
+            TransactionError::InstructionError(
+                1,
+                InstructionError::Custom(SwigError::InvalidRentClaimerValue as u32)
+            )
+        );
+        assert_eq!(context.svm.get_account(&swig).unwrap(), before);
+    }
+    // The caller can abandon that candidate, resume another, then finalize.
+    for _ in 0..2 {
+        send_rent_candidate(&mut context, swig, &root, recipient, true).unwrap();
+    }
+    send_rent_candidate(&mut context, swig, &root, recipient, false).unwrap();
 }

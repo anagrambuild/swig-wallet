@@ -201,7 +201,9 @@ pub fn process_action(
         SwigInstruction::CloseSubAccountV2 => process_close_sub_account_v2(accounts, data),
         SwigInstruction::CloseSwigV1 => process_close_swig_v1(accounts, data),
         SwigInstruction::ReplaceAuthorityV1 => process_replace_authority_v1(accounts, data),
-        SwigInstruction::SetRentClaimerV1 => process_set_rent_claimer_v1(accounts, data),
+        SwigInstruction::SetRentClaimerV1 | SwigInstruction::ValidateRentClaimerV1 => {
+            process_set_rent_claimer_v1(accounts, data)
+        },
         SwigInstruction::AddAuthorizationLockV1 => {
             process_add_authorization_lock_v1(accounts, data)
         },
