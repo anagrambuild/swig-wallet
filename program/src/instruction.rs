@@ -432,4 +432,12 @@ pub enum SwigInstruction {
     #[account(2, writable, signer, name="payer", desc="the payer")]
     #[account(3, name="system_program", desc="the system program")]
     RemoveAuthorizationLockV1 = 26,
+
+    /// Validates the next bounded batch of V2 children for a proposed rent
+    /// recipient. Progress is not an active rent claim. Repeat with the same
+    /// recipient to resume; a different recipient restarts validation.
+    #[account(0, writable, name="swig", desc="the swig smart wallet")]
+    #[account(1, writable, signer, name="payer", desc="the payer")]
+    #[account(2, name="system_program", desc="the system program")]
+    ValidateRentClaimerV1 = 27,
 }

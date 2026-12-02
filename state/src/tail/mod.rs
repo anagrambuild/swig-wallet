@@ -16,7 +16,7 @@
 //! offset 0: kind       u8      kind of data (see TailKind)
 //! offset 1: version    u8
 //! offset 2: value_len  u16     length of `value`
-//! offset 4: reserved   u8;4    zero
+//! offset 4: payload    u8;4    kind-specific (normally zero)
 //! offset 8: value      [u8; value_len]
 //! ```
 //!
@@ -28,6 +28,7 @@ pub mod active_sub_account_count;
 pub mod authorization_locks;
 pub mod config_seed_prefix;
 pub mod rent_claimer;
+pub mod rent_claimer_validation;
 
 use core::convert::TryInto;
 
@@ -39,7 +40,7 @@ use alloc::vec::Vec;
 use crate::SwigStateError;
 
 /// Length of every tail entry header:
-/// `[kind][version][value_len:u16][reserved:u8;4]`.
+/// `[kind][version][value_len:u16][payload:u8;4]`.
 pub const TAIL_HEADER_LEN: usize = 8;
 
 /// Structured view of the 8-byte header common to each tail entry.
@@ -90,6 +91,7 @@ pub enum TailReadError {
     InvalidValueLen { expected: usize, found: usize },
     InvalidSeedPrefixLength(usize),
     InvalidSeedPrefix,
+    InvalidRentClaimerValidation,
 }
 
 impl From<TailReadError> for ProgramError {
@@ -143,6 +145,7 @@ pub enum AnyTailEntry<'a> {
     ActiveSubAccountCount(active_sub_account_count::ActiveSubAccountCountEntry<'a>),
     AuthorizationLocks(authorization_locks::AuthorizationLocksEntry<'a>),
     RentClaimer(rent_claimer::RentClaimerEntry<'a>),
+    RentClaimerValidation(rent_claimer_validation::RentClaimerValidation),
     Unknown(UnknownTailEntry<'a>),
 }
 
@@ -167,6 +170,10 @@ impl<'a> AnyTailEntry<'a> {
             Some(TailKind::RentClaimer) => {
                 let (entry, consumed) = rent_claimer::RentClaimerEntry::read(buf)?;
                 Ok((Self::RentClaimer(entry), consumed))
+            },
+            Some(TailKind::RentClaimerValidation) => {
+                let (entry, consumed) = rent_claimer_validation::RentClaimerValidation::read(buf)?;
+                Ok((Self::RentClaimerValidation(entry), consumed))
             },
             None => {
                 let header = TailHeader::parse(buf)?;
@@ -230,6 +237,8 @@ pub enum TailKind {
     AuthorizationLocks = 3,
     /// Immutable first seed of the config PDA.
     ConfigSeedPrefix = 4,
+    /// Recipient-bound validation progress; header payload is the next V2 ID.
+    RentClaimerValidation = 5,
 }
 
 impl TailKind {
@@ -238,6 +247,9 @@ impl TailKind {
         match value {
             x if x == TailKind::ConfigSeedPrefix as u8 => Some(TailKind::ConfigSeedPrefix),
             x if x == TailKind::RentClaimer as u8 => Some(TailKind::RentClaimer),
+            x if x == TailKind::RentClaimerValidation as u8 => {
+                Some(TailKind::RentClaimerValidation)
+            },
             x if x == TailKind::ActiveSubAccountCount as u8 => {
                 Some(TailKind::ActiveSubAccountCount)
             },
@@ -251,7 +263,8 @@ impl TailKind {
     }
 }
 
-/// The largest tail any current tail type can produce.
+/// The largest tail any current tail type can produce. Rent validation and an
+/// immutable rent claim are mutually exclusive and occupy the same space.
 pub const MAX_TAIL_LEN: usize = rent_claimer::ENTRY_LEN
     + active_sub_account_count::ENTRY_LEN
     + authorization_locks::MAX_ENTRY_LEN
@@ -261,6 +274,7 @@ pub const MAX_TAIL_LEN: usize = rent_claimer::ENTRY_LEN
 /// unknown kinds, malformed versions, and non-zero reserved bytes fail closed.
 pub fn validate_strict(mut tail_data: &[u8]) -> Result<(), ProgramError> {
     let mut seen_rent_claimer = false;
+    let mut seen_rent_validation = false;
     let mut seen_active_count = false;
     let mut seen_authorization_locks = false;
     let mut seen_config_prefix = false;
@@ -279,12 +293,19 @@ pub fn validate_strict(mut tail_data: &[u8]) -> Result<(), ProgramError> {
             },
             AnyTailEntry::RentClaimer(entry) => {
                 if seen_rent_claimer
+                    || seen_rent_validation
                     || entry.header.version != rent_claimer::VERSION
                     || entry.header.payload != [0u8; 4]
                 {
                     return Err(SwigStateError::InvalidRentClaimerLayout.into());
                 }
                 seen_rent_claimer = true;
+            },
+            AnyTailEntry::RentClaimerValidation(_) => {
+                if seen_rent_validation || seen_rent_claimer {
+                    return Err(SwigStateError::InvalidRentClaimerLayout.into());
+                }
+                seen_rent_validation = true;
             },
             AnyTailEntry::ActiveSubAccountCount(entry) => {
                 if seen_active_count

@@ -1495,3 +1495,107 @@ fn k3_two_sets_in_one_tx_fails() {
     );
     assert_eq!(configured_claimer(&context, &swig_pubkey), None);
 }
+
+fn assert_validation_signature(
+    context: &mut SwigTestContext,
+    swig: Pubkey,
+    recipient: Pubkey,
+    instructions: Vec<solana_sdk::instruction::Instruction>,
+) {
+    let before = context.svm.get_account(&swig).unwrap();
+    // Signed validation cannot be converted to a final setter or a new recipient.
+    for offset in [0, 8] {
+        let mut modified = instructions.clone();
+        let ix = modified.last_mut().unwrap();
+        if offset == 0 {
+            ix.data[0] = 17;
+        } else {
+            ix.data[8] ^= 1;
+        }
+        let msg = v0::Message::try_compile(
+            &context.default_payer.pubkey(),
+            &modified,
+            &[],
+            context.svm.latest_blockhash(),
+        )
+        .unwrap();
+        let tx =
+            VersionedTransaction::try_new(VersionedMessage::V0(msg), &[&context.default_payer])
+                .unwrap();
+        assert!(context.svm.send_transaction(tx).is_err());
+        assert_eq!(context.svm.get_account(&swig).unwrap(), before);
+    }
+    let msg = v0::Message::try_compile(
+        &context.default_payer.pubkey(),
+        &instructions,
+        &[],
+        context.svm.latest_blockhash(),
+    )
+    .unwrap();
+    let tx = VersionedTransaction::try_new(VersionedMessage::V0(msg), &[&context.default_payer])
+        .unwrap();
+    context.svm.send_transaction(tx).unwrap();
+    assert_eq!(configured_claimer(context, &swig), None);
+    let account = context.svm.get_account(&swig).unwrap();
+    let parts = Swig::split_parts(&account.data).unwrap();
+    let progress = swig_state::tail::rent_claimer_validation::read(parts.tail)
+        .unwrap()
+        .unwrap();
+    assert_eq!(progress.recipient, recipient.to_bytes());
+    assert_eq!(progress.next_sub_account_id, 0);
+}
+
+#[test_log::test]
+fn validation_secp256k1_signature_binds_opcode_and_recipient() {
+    let mut context = setup_test_context().unwrap();
+    let wallet = LocalSigner::random();
+    let id = rand::random::<[u8; 32]>();
+    let (swig_pubkey, _) = create_swig_secp256k1(&mut context, &wallet, id).unwrap();
+
+    let claimer = Keypair::new().pubkey();
+    let next_counter = secp256k1_counter(&context, &swig_pubkey, &wallet) + 1;
+    let mut signing_fn = |payload: &[u8]| -> [u8; 65] {
+        let mut hash = [0u8; 32];
+        hash.copy_from_slice(&payload[..32]);
+        wallet.sign_hash_sync(&B256::from(hash)).unwrap().as_bytes()
+    };
+
+    let set_ix = swig_interface::ValidateRentClaimerV1Instruction::new_with_secp256k1_authority(
+        swig_pubkey,
+        context.default_payer.pubkey(),
+        &mut signing_fn,
+        context.svm.get_sysvar::<Clock>().slot,
+        next_counter,
+        0, // role_id
+        claimer.to_bytes(),
+    )
+    .unwrap();
+    assert_validation_signature(&mut context, swig_pubkey, claimer, vec![set_ix]);
+}
+
+#[test_log::test]
+fn validation_secp256r1_signature_binds_opcode_and_recipient() {
+    let mut context = setup_test_context().unwrap();
+    let (signing_key, public_key) = create_test_secp256r1_keypair();
+    let id = rand::random::<[u8; 32]>();
+    let (swig_pubkey, _) = create_swig_secp256r1(&mut context, &public_key, id).unwrap();
+
+    let claimer = Keypair::new().pubkey();
+    let mut authority_fn = |message_hash: &[u8]| -> [u8; 64] {
+        use solana_secp256r1_program::sign_message;
+        sign_message(message_hash, &signing_key.private_key_to_der().unwrap()).unwrap()
+    };
+
+    let set_ixs = swig_interface::ValidateRentClaimerV1Instruction::new_with_secp256r1_authority(
+        swig_pubkey,
+        context.default_payer.pubkey(),
+        &mut authority_fn,
+        context.svm.get_sysvar::<Clock>().slot,
+        1, // counter
+        0, // role_id
+        claimer.to_bytes(),
+        &public_key,
+    )
+    .unwrap();
+    assert_validation_signature(&mut context, swig_pubkey, claimer, set_ixs);
+}

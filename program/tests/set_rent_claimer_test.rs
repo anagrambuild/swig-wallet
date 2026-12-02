@@ -445,3 +445,173 @@ fn test_set_rent_claimer_requires_permission() {
         "authority without All/CloseSwigAuthority must fail"
     );
 }
+
+#[test]
+fn test_set_rent_claimer_rejects_existing_v1_child_without_mutation() {
+    for enabled in [true, false] {
+        let mut context = setup_test_context().unwrap();
+        let root = Keypair::new();
+        let delegate = Keypair::new();
+        let id = [0x72; 32];
+        let (swig, _) = create_swig_ed25519(&mut context, &root, id).unwrap();
+        add_sub_account_authority(&mut context, &swig, &root, &delegate);
+        let child = create_sub_account(&mut context, &swig, &delegate, 1, id).unwrap();
+        if !enabled {
+            toggle_sub_account(&mut context, &swig, &child, &delegate, 1, 1, false).unwrap();
+        }
+        let before = [swig, child].map(|address| context.svm.get_account(&address));
+        assert_eq!(
+            send_set_rent_claimer(&mut context, swig, &root, child),
+            Err(TransactionError::InstructionError(
+                1,
+                InstructionError::Custom(ERR_INVALID_RENT_CLAIMER_VALUE),
+            ))
+        );
+        assert_eq!(
+            before,
+            [swig, child].map(|address| context.svm.get_account(&address))
+        );
+    }
+}
+
+#[test]
+fn test_set_rent_claimer_accepts_unrelated_pdas_with_live_children() {
+    for use_other_swig in [false, true] {
+        let mut context = setup_test_context().unwrap();
+        let root = Keypair::new();
+        let delegate = Keypair::new();
+        let id = [0x73; 32];
+        let (swig, _) = create_swig_ed25519(&mut context, &root, id).unwrap();
+        add_sub_account_authority(&mut context, &swig, &root, &delegate);
+        let child = create_sub_account(&mut context, &swig, &delegate, 1, id).unwrap();
+        let recipient = if use_other_swig {
+            let other_root = Keypair::new();
+            let (other_swig, _) =
+                create_swig_ed25519(&mut context, &other_root, [0x74; 32]).unwrap();
+            Pubkey::find_program_address(
+                &swig_wallet_address_seeds(other_swig.as_ref()),
+                &program_id(),
+            )
+            .0
+        } else {
+            Pubkey::find_program_address(&[b"rent-recipient"], &Pubkey::new_from_array([77; 32])).0
+        };
+        assert!(!recipient.is_on_curve());
+        let child_before = context.svm.get_account(&child);
+        send_set_rent_claimer(&mut context, swig, &root, recipient).unwrap();
+        let account = context.svm.get_account(&swig).unwrap();
+        let parts = Swig::split_parts(&account.data).unwrap();
+        assert_eq!(
+            rent_claimer::read_strict(parts.tail).unwrap(),
+            Some(&recipient.to_bytes())
+        );
+        assert_eq!(active_sub_account_count::read(parts.tail).unwrap(), Some(1));
+        assert_eq!(context.svm.get_account(&child), child_before);
+    }
+}
+
+fn send_validation(
+    context: &mut SwigTestContext,
+    swig: Pubkey,
+    authority: &Keypair,
+    role_id: u32,
+    recipient: Pubkey,
+) -> Result<(), TransactionError> {
+    let ix = swig_interface::ValidateRentClaimerV1Instruction::new_with_ed25519_authority(
+        swig,
+        context.default_payer.pubkey(),
+        authority.pubkey(),
+        role_id,
+        recipient.to_bytes(),
+    )
+    .unwrap();
+    context.svm.expire_blockhash();
+    let msg = v0::Message::try_compile(
+        &context.default_payer.pubkey(),
+        &[ix],
+        &[],
+        context.svm.latest_blockhash(),
+    )
+    .unwrap();
+    let tx = VersionedTransaction::try_new(
+        VersionedMessage::V0(msg),
+        &[&context.default_payer, authority],
+    )
+    .unwrap();
+    context
+        .svm
+        .send_transaction(tx)
+        .map(|_| ())
+        .map_err(|error| error.err)
+}
+
+#[test]
+fn validation_does_not_reserve_a_future_v1_child_and_finalization_rechecks_it() {
+    let mut context = setup_test_context().unwrap();
+    let root = Keypair::new();
+    let delegate = Keypair::new();
+    let id = [0x75; 32];
+    let (swig, _) = create_swig_ed25519(&mut context, &root, id).unwrap();
+    add_sub_account_authority(&mut context, &swig, &root, &delegate);
+    let recipient = Pubkey::find_program_address(
+        &swig_state::swig::sub_account_seeds(&id, &1u32.to_le_bytes()),
+        &program_id(),
+    )
+    .0;
+    send_validation(&mut context, swig, &root, 0, recipient).unwrap();
+    let before = context.svm.get_account(&swig).unwrap();
+    // A role without All or CloseSwigAuthority cannot replace pending progress.
+    assert_eq!(
+        send_validation(&mut context, swig, &delegate, 1, Pubkey::new_unique()),
+        Err(TransactionError::InstructionError(
+            0,
+            InstructionError::Custom(
+                swig_state::SwigAuthenticateError::PermissionDeniedMissingPermission as u32
+            )
+        ))
+    );
+    assert_eq!(context.svm.get_account(&swig).unwrap(), before);
+    let child = create_sub_account(&mut context, &swig, &delegate, 1, id).unwrap();
+    assert_eq!(child, recipient);
+    let before = context.svm.get_account(&swig).unwrap();
+    assert_eq!(
+        send_set_rent_claimer(&mut context, swig, &root, recipient),
+        Err(TransactionError::InstructionError(
+            1,
+            InstructionError::Custom(ERR_INVALID_RENT_CLAIMER_VALUE)
+        ))
+    );
+    assert_eq!(context.svm.get_account(&swig).unwrap(), before);
+    send_set_rent_claimer(&mut context, swig, &root, Pubkey::new_unique()).unwrap();
+}
+
+#[test]
+fn malformed_progress_cannot_skip_history_even_when_changing_candidate() {
+    use swig_state::tail::rent_claimer_validation::{self, RentClaimerValidation};
+    let mut context = setup_test_context().unwrap();
+    let root = Keypair::new();
+    let (swig, _) = create_swig_ed25519(&mut context, &root, [0x76; 32]).unwrap();
+    let recipient = Pubkey::new_unique();
+    send_validation(&mut context, swig, &root, 0, recipient).unwrap();
+    let mut account = context.svm.get_account(&swig).unwrap();
+    let parts = Swig::split_parts_mut(&mut account.data).unwrap();
+    rent_claimer_validation::replace(
+        parts.tail,
+        &rent_claimer_validation::entry(&RentClaimerValidation {
+            recipient: recipient.to_bytes(),
+            next_sub_account_id: 1,
+        }),
+    )
+    .unwrap();
+    context.svm.set_account(swig, account.clone()).unwrap();
+    for candidate in [recipient, Pubkey::new_unique()] {
+        assert_eq!(
+            send_validation(&mut context, swig, &root, 0, candidate),
+            Err(TransactionError::InstructionError(
+                0,
+                InstructionError::InvalidAccountData
+            ))
+        );
+        assert_eq!(context.svm.get_account(&swig).unwrap(), account);
+    }
+}
