@@ -52,6 +52,10 @@ IX 1: Swig::SignV2(role_id) -> inner CPI instructions
 
 ## Setting Up an Agent Role
 
+The Rust SDK and `AgentRoleConfig` are maintained in
+[swig-protocol-sdk](https://github.com/anagrambuild/swig-protocol-sdk/tree/main/solana/rust/sdk).
+Make SDK changes and regression tests there; this repository owns the oracle and program tests.
+
 Use `AgentRoleConfig` from `swig-sdk` to build the authority, serialized data,
 and permission actions in one call:
 

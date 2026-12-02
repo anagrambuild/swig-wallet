@@ -4,10 +4,7 @@
 /// permission checks.
 use no_padding::NoPadding;
 use pinocchio::{
-    account_info::AccountInfo,
-    program_error::ProgramError,
-    pubkey::Pubkey,
-    sysvars::{clock::Clock, Sysvar},
+    account_info::AccountInfo, program_error::ProgramError, pubkey::Pubkey, sysvars::Sysvar,
     ProgramResult,
 };
 use swig_assertions::*;
@@ -25,7 +22,8 @@ use crate::{
         accounts::{Context, SubAccountSignV1Accounts},
         SwigInstruction,
     },
-    util::build_restricted_keys,
+    isolation::IsolationGuard,
+    util::assert_system_account_invariants,
     AccountClassification,
 };
 
@@ -97,8 +95,12 @@ impl<'a> SubAccountSignV1<'a> {
         }
         let (inst, rest) = unsafe { data.split_at_unchecked(SubAccountSignV1Args::LEN) };
         let args = unsafe { SubAccountSignV1Args::load_unchecked(inst)? };
+        let instruction_payload_len = args.instruction_payload_len as usize;
+        if instruction_payload_len > rest.len() {
+            return Err(SwigError::InvalidSwigSignInstructionDataTooShort.into());
+        }
         let (instruction_payload, authority_payload) =
-            unsafe { rest.split_at_unchecked(args.instruction_payload_len as usize) };
+            unsafe { rest.split_at_unchecked(instruction_payload_len) };
         Ok(Self {
             args,
             authority_payload,
@@ -131,7 +133,6 @@ pub fn sub_account_sign_v1(
     data: &[u8],
     account_classifiers: &[AccountClassification],
 ) -> ProgramResult {
-    check_stack_height(1, SwigError::Cpi)?;
     check_self_owned(ctx.accounts.swig, SwigError::OwnerMismatchSubAccount)?;
     check_system_owner(ctx.accounts.sub_account, SwigError::OwnerMismatchSubAccount)?;
     let sign_v1 = SubAccountSignV1::from_instruction_bytes(data)?;
@@ -139,37 +140,19 @@ pub fn sub_account_sign_v1(
     if unsafe { *swig_account_data.get_unchecked(0) } != Discriminator::SwigConfigAccount as u8 {
         return Err(SwigError::InvalidSwigAccountDiscriminator.into());
     }
-    let (swig_header, swig_roles) = unsafe { swig_account_data.split_at_mut_unchecked(Swig::LEN) };
-    let swig = unsafe { Swig::load_unchecked(swig_header)? };
+    let parts = Swig::split_parts_mut(swig_account_data)?;
+    let swig = parts.state;
+    let swig_roles = parts.roles;
 
-    let role_opt = Swig::get_mut_role(sign_v1.args.role_id, swig_roles)?;
-    if role_opt.is_none() {
-        return Err(SwigError::InvalidAuthorityNotFoundByRoleId.into());
-    }
-
-    let role = role_opt.unwrap();
-
-    // Store authority info before authentication (to avoid borrow checker issues)
-    let is_session_based = role.authority.session_based();
-
-    let clock = Clock::get()?;
-    let slot = clock.slot;
-
-    if is_session_based {
-        role.authority.authenticate_session(
-            all_accounts,
-            sign_v1.authority_payload,
-            sign_v1.instruction_payload,
-            slot,
-        )?;
-    } else {
-        role.authority.authenticate(
-            all_accounts,
-            sign_v1.authority_payload,
-            sign_v1.instruction_payload,
-            slot,
-        )?;
-    }
+    let (role, _) = swig_state::authority::counter::authenticate_role(
+        swig_roles,
+        sign_v1.args.role_id,
+        all_accounts,
+        sign_v1.authority_payload,
+        sign_v1.instruction_payload,
+        false,
+    )?
+    .ok_or(SwigError::InvalidAuthorityNotFoundByRoleId)?;
 
     // Find the SubAccount action to get sub-account metadata (after authentication)
     let sub_account_action =
@@ -196,6 +179,14 @@ pub fn sub_account_sign_v1(
     let sub_account_bump = sub_account.bump;
     let sub_account_role_id = sub_account.role_id;
     let sub_account_swig_id = sub_account.swig_id;
+    let mut isolation = IsolationGuard::new(all_accounts);
+    isolation.capture_signers(ctx.accounts.sub_account.key())?;
+    isolation.capture_seeded_accounts(sign_v1.instruction_payload)?;
+    for (index, account) in all_accounts.iter().enumerate() {
+        if account.is_writable() && account.key() != ctx.accounts.sub_account.key() {
+            isolation.snapshot(index)?;
+        }
+    }
     let rkeys: &[&Pubkey] = &[];
     let ix_iter = InstructionIterator::new(
         all_accounts,
@@ -222,14 +213,38 @@ pub fn sub_account_sign_v1(
         }
     }
 
+    isolation.validate()?;
+    assert_system_account_invariants(ctx.accounts.sub_account)?;
+
     // Check that the sub-account maintains sufficient lamports for rent exemption
     // Ensure the account has some minimum balance for rent exemption
     let account_data = unsafe { ctx.accounts.sub_account.borrow_data_unchecked() };
-    let rent_exempt_minimum =
-        pinocchio::sysvars::rent::Rent::get()?.minimum_balance(account_data.len());
+    let rent_exempt_minimum = crate::util::rent::minimum_balance(
+        &pinocchio::sysvars::rent::Rent::get()?,
+        account_data.len(),
+    );
     let current_lamports = unsafe { *ctx.accounts.sub_account.borrow_lamports_unchecked() };
     if current_lamports < rent_exempt_minimum {
         return Err(SwigAuthenticateError::PermissionDeniedInsufficientBalance.into());
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use swig_state::IntoBytes;
+
+    #[test]
+    fn from_instruction_bytes_rejects_short_instruction_payload() {
+        let args = SubAccountSignV1Args::new(0, 4);
+        let mut data = args.into_bytes().unwrap().to_vec();
+        data.extend_from_slice(&[1, 2]);
+
+        assert!(matches!(
+            SubAccountSignV1::from_instruction_bytes(&data),
+            Err(ProgramError::Custom(code))
+                if code == SwigError::InvalidSwigSignInstructionDataTooShort as u32
+        ));
+    }
 }

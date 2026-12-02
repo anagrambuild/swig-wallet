@@ -6,14 +6,8 @@ use core::mem::MaybeUninit;
 
 use no_padding::NoPadding;
 use pinocchio::{
-    account_info::AccountInfo,
-    instruction::Signer,
-    memory::sol_memcmp,
-    msg,
-    program_error::ProgramError,
-    pubkey::Pubkey,
-    sysvars::{clock::Clock, Sysvar},
-    ProgramResult,
+    account_info::AccountInfo, instruction::Signer, memory::sol_memcmp, msg,
+    program_error::ProgramError, pubkey::Pubkey, ProgramResult,
 };
 use pinocchio_token::instructions::Transfer;
 use swig_assertions::*;
@@ -120,8 +114,12 @@ pub fn withdraw_from_sub_account_v1(
     )?;
     let withdraw = WithdrawFromSubAccountV1::from_instruction_bytes(data)?;
     let swig_account_data = unsafe { ctx.accounts.swig.borrow_mut_data_unchecked() };
-    let (swig_header, swig_roles) = unsafe { swig_account_data.split_at_mut_unchecked(Swig::LEN) };
-    let swig = unsafe { Swig::load_unchecked(&swig_header)? };
+    if swig_account_data[0] != Discriminator::SwigConfigAccount as u8 {
+        return Err(SwigError::InvalidSwigAccountDiscriminator.into());
+    }
+    let parts = Swig::split_parts_mut(swig_account_data)?;
+    let swig = parts.state;
+    let swig_roles = parts.roles;
 
     let swig_wallet_address_seeds = swig_wallet_address_seeds(ctx.accounts.swig.key().as_ref());
     // Validate that the swig wallet address is the correct PDA derived from the
@@ -133,38 +131,22 @@ pub fn withdraw_from_sub_account_v1(
         return Err(SwigError::InvalidSwigSubAccountSwigIdMismatch.into());
     }
 
-    // Verify the swig account has the correct discriminator
-    if unsafe { *swig_header.get_unchecked(0) } != Discriminator::SwigConfigAccount as u8 {
-        return Err(SwigError::InvalidSwigAccountDiscriminator.into());
-    }
     // We'll get sub-account metadata from the SubAccount action later after
     // authentication
-    let role_opt = Swig::get_mut_role(withdraw.args.role_id, swig_roles)?;
+
+    let role_opt = swig_state::authority::counter::authenticate_role(
+        swig_roles,
+        withdraw.args.role_id,
+        all_accounts,
+        withdraw.authority_payload,
+        withdraw.data_payload,
+        false,
+    )?;
     if role_opt.is_none() {
         return Err(SwigError::InvalidAuthorityNotFoundByRoleId.into());
     }
-    let role = role_opt.unwrap();
+    let (role, _) = role_opt.unwrap();
 
-    // Authenticate the authority
-    let clock = Clock::get()?;
-    let slot = clock.slot;
-
-    // Authenticate based on authority type (session-based or not)
-    if role.authority.session_based() {
-        role.authority.authenticate_session(
-            all_accounts,
-            withdraw.authority_payload,
-            withdraw.data_payload,
-            slot,
-        )?;
-    } else {
-        role.authority.authenticate(
-            all_accounts,
-            withdraw.authority_payload,
-            withdraw.data_payload,
-            slot,
-        )?;
-    }
     // Check if the role has the required permissions
     let all_action = role.get_action::<All>(&[])?;
     let manage_authority_action = role.get_action::<ManageAuthority>(&[])?;
@@ -229,8 +211,8 @@ pub fn withdraw_from_sub_account_v1(
         let mut found_role_id = None;
         let mut found_bump = None;
 
-        // Try role IDs from 0 to some reasonable maximum (let's try up to 10)
-        for potential_role_id in 0u32..=10u32 {
+        // role_counter is monotonic, so this also covers removed creator roles.
+        for potential_role_id in 0..swig.role_counter {
             let role_id_bytes = potential_role_id.to_le_bytes();
             let sub_account_seeds = swig_state::swig::sub_account_seeds(&swig.id, &role_id_bytes);
             let (derived_address, bump) =

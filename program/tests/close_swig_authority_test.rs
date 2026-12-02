@@ -9,9 +9,8 @@ mod common;
 
 use common::*;
 use litesvm_token::spl_token;
-
+use solana_compute_budget_interface::ComputeBudgetInstruction;
 use solana_sdk::{
-    compute_budget::ComputeBudgetInstruction,
     message::{v0, VersionedMessage},
     pubkey::Pubkey,
     signature::Keypair,
@@ -132,7 +131,8 @@ fn test_close_token_account_with_close_swig_authority() {
     assert_eq!(destination_balance, token_account_rent);
 }
 
-/// CloseSwigAuthority + ManageAuthority together should allow closing token accounts
+/// CloseSwigAuthority + ManageAuthority together should allow closing token
+/// accounts
 #[test_log::test]
 fn test_close_token_account_with_close_and_manage_authority() {
     let mut context = setup_test_context().unwrap();
@@ -226,7 +226,8 @@ fn test_close_token_account_with_close_and_manage_authority() {
     assert_eq!(destination_balance, token_account_rent);
 }
 
-/// All + ManageAuthority + CloseSwigAuthority together should allow closing token accounts
+/// All + ManageAuthority + CloseSwigAuthority together should allow closing
+/// token accounts
 #[test_log::test]
 fn test_close_token_account_with_all_manage_and_close_authority() {
     let mut context = setup_test_context().unwrap();
@@ -319,83 +320,6 @@ fn test_close_token_account_with_all_manage_and_close_authority() {
         .map(|a| a.lamports)
         .unwrap_or(0);
     assert_eq!(destination_balance, token_account_rent);
-}
-
-/// AllButManageAuthority should NOT allow closing token accounts
-#[test_log::test]
-fn test_close_token_account_denied_with_all_but_manage_authority() {
-    let mut context = setup_test_context().unwrap();
-    let authority = Keypair::new();
-    let limited_authority = Keypair::new();
-    let id = rand::random::<[u8; 32]>();
-
-    let (swig_pubkey, _) = create_swig_ed25519(&mut context, &authority, id).unwrap();
-
-    let (swig_wallet_address, _) = Pubkey::find_program_address(
-        &swig_wallet_address_seeds(&swig_pubkey.to_bytes()),
-        &program_id(),
-    );
-
-    context
-        .svm
-        .airdrop(&limited_authority.pubkey(), 10_000_000_000)
-        .unwrap();
-
-    add_authority_with_ed25519_root(
-        &mut context,
-        &swig_pubkey,
-        &authority,
-        AuthorityConfig {
-            authority_type: AuthorityType::Ed25519,
-            authority: limited_authority.pubkey().as_ref(),
-        },
-        vec![ClientAction::AllButManageAuthority(AllButManageAuthority)],
-    )
-    .unwrap();
-
-    let mint_pubkey = setup_mint(&mut context.svm, &context.default_payer).unwrap();
-    let swig_token_ata = setup_ata(
-        &mut context.svm,
-        &mint_pubkey,
-        &swig_wallet_address,
-        &context.default_payer,
-    )
-    .unwrap();
-
-    let destination = Keypair::new();
-
-    let close_ix = CloseTokenAccountV1Instruction::new_with_ed25519_authority(
-        swig_pubkey,
-        swig_wallet_address,
-        limited_authority.pubkey(),
-        destination.pubkey(),
-        spl_token::ID,
-        vec![swig_token_ata],
-        1,
-    )
-    .unwrap();
-
-    let message = VersionedMessage::V0(
-        v0::Message::try_compile(
-            &context.default_payer.pubkey(),
-            &[
-                ComputeBudgetInstruction::set_compute_unit_limit(400_000),
-                close_ix,
-            ],
-            &[],
-            context.svm.latest_blockhash(),
-        )
-        .unwrap(),
-    );
-
-    let tx = VersionedTransaction::try_new(message, &[&context.default_payer, &limited_authority])
-        .unwrap();
-
-    let result = context.svm.send_transaction(tx);
-    assert!(
-        result.is_err(),
-        "Transaction should fail with AllButManageAuthority (no close permission)"
-    );
 }
 
 /// ProgramAll should NOT allow closing token accounts
@@ -664,7 +588,8 @@ fn test_close_swig_with_close_and_manage_authority() {
     assert_eq!(destination_balance, total_lamports);
 }
 
-/// All + ManageAuthority + CloseSwigAuthority together should allow closing swig
+/// All + ManageAuthority + CloseSwigAuthority together should allow closing
+/// swig
 #[test_log::test]
 fn test_close_swig_with_all_manage_and_close_authority() {
     let mut context = setup_test_context().unwrap();

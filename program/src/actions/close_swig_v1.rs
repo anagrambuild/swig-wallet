@@ -18,10 +18,12 @@ use swig_state::{
         all::All, close_swig_authority::CloseSwigAuthority, manage_authority::ManageAuthority,
     },
     swig::{swig_wallet_address_seeds, swig_wallet_address_signer, Swig},
+    tail::{authorization_locks, rent_claimer},
     Discriminator, IntoBytes, SwigAuthenticateError, Transmutable,
 };
 
 use crate::{
+    actions::sub_account_lifecycle::active_count_for_close,
     error::SwigError,
     instruction::{
         accounts::{CloseSwigV1Accounts, Context},
@@ -79,8 +81,34 @@ impl<'a> CloseSwigV1<'a> {
     }
 }
 
+/// Validates that close proceeds cannot be routed to an unrecoverable or
+/// Swig-owned destination. A configured rent claimer additionally pins the
+/// only permitted destination.
+fn validate_close_destination(
+    destination: &Pubkey,
+    destination_is_writable: bool,
+    swig: &Pubkey,
+    swig_wallet_address: &Pubkey,
+    configured_rent_claimer: Option<&[u8; 32]>,
+) -> ProgramResult {
+    if !destination_is_writable
+        || destination == &[0u8; 32]
+        || destination == swig
+        || destination == swig_wallet_address
+    {
+        return Err(SwigError::InvalidRentClaimerDestination.into());
+    }
+
+    if let Some(claimer) = configured_rent_claimer {
+        if destination != claimer {
+            return Err(SwigError::InvalidRentClaimerDestination.into());
+        }
+    }
+
+    Ok(())
+}
+
 /// Closes the Swig account and returns all lamports to destination.
-///
 pub fn close_swig_v1(
     ctx: Context<CloseSwigV1Accounts>,
     accounts: &[AccountInfo],
@@ -104,8 +132,20 @@ pub fn close_swig_v1(
         return Err(SwigError::InvalidSwigAccountDiscriminator.into());
     }
 
-    let (swig_header, swig_roles) = unsafe { swig_account_data.split_at_mut_unchecked(Swig::LEN) };
-    let swig = unsafe { Swig::load_unchecked(swig_header)? };
+    // Retain either parent version while a live child still depends on it.
+    if active_count_for_close(swig_account_data)? != 0 {
+        return Err(SwigError::ActiveSubAccountsRemain.into());
+    }
+
+    let parts = Swig::split_parts_mut(swig_account_data)?;
+    let swig = parts.state;
+    let swig_roles = parts.roles;
+    let configured_rent_claimer = rent_claimer::read_strict(parts.tail)?;
+    let current_slot = Clock::get()?.slot;
+    // Closing drains the wallet address, which would void active reservations.
+    if authorization_locks::has_active_locks(parts.tail, current_slot)? {
+        return Err(SwigError::AuthorizationLockActive.into());
+    }
 
     // Verify swig_wallet_address is the correct PDA
     let (expected_wallet_address, _wallet_bump) = pinocchio::pubkey::find_program_address(
@@ -117,29 +157,19 @@ pub fn close_swig_v1(
     }
 
     // Get and authenticate role
-    let role_opt = Swig::get_mut_role(close_ix.args.role_id, swig_roles)?;
+
+    let role_opt = swig_state::authority::counter::authenticate_role(
+        swig_roles,
+        close_ix.args.role_id,
+        accounts,
+        close_ix.authority_payload,
+        close_ix.args.into_bytes()?,
+        false,
+    )?;
     if role_opt.is_none() {
         return Err(SwigError::InvalidAuthorityNotFoundByRoleId.into());
     }
-    let role = role_opt.unwrap();
-
-    // Authenticate
-    let current_slot = Clock::get()?.slot;
-    if role.authority.session_based() {
-        role.authority.authenticate_session(
-            accounts,
-            close_ix.authority_payload,
-            close_ix.args.into_bytes()?,
-            current_slot,
-        )?;
-    } else {
-        role.authority.authenticate(
-            accounts,
-            close_ix.authority_payload,
-            close_ix.args.into_bytes()?,
-            current_slot,
-        )?;
-    }
+    let (role, _) = role_opt.unwrap();
 
     // Check permissions: must have All, ManageAuthority, or CloseSwigAuthority
     let has_all = role.get_action::<All>(&[])?.is_some();
@@ -148,6 +178,13 @@ pub fn close_swig_v1(
     if !has_all && !has_manage && !has_close {
         return Err(SwigAuthenticateError::PermissionDeniedMissingPermission.into());
     }
+    validate_close_destination(
+        ctx.accounts.destination.key(),
+        ctx.accounts.destination.is_writable(),
+        ctx.accounts.swig.key(),
+        ctx.accounts.swig_wallet_address.key(),
+        configured_rent_claimer,
+    )?;
 
     // Store swig values before dropping borrow
     let wallet_bump = swig.wallet_bump;
@@ -155,15 +192,16 @@ pub fn close_swig_v1(
 
     // Check that swig account only has rent-exempt minimum (no excess SOL balance)
     let rent = Rent::get()?;
-    let swig_rent_exempt = rent.minimum_balance(swig_data_len);
+    let swig_rent_exempt = crate::util::rent::minimum_balance(&rent, swig_data_len);
     let swig_lamports = ctx.accounts.swig.lamports();
     if swig_lamports > swig_rent_exempt {
         return Err(SwigError::WalletNotEmpty.into());
     }
 
-    // Check that swig_wallet_address only has rent-exempt minimum (no excess SOL balance)
-    // swig_wallet_address is a 0-size system account, so rent exempt is for 0 bytes
-    let wallet_rent_exempt = rent.minimum_balance(0);
+    // Check that swig_wallet_address only has rent-exempt minimum (no excess SOL
+    // balance) swig_wallet_address is a 0-size system account, so rent exempt
+    // is for 0 bytes
+    let wallet_rent_exempt = crate::util::rent::minimum_balance(&rent, 0);
     let wallet_lamports = ctx.accounts.swig_wallet_address.lamports();
     if wallet_lamports > wallet_rent_exempt {
         return Err(SwigError::WalletNotEmpty.into());
@@ -182,7 +220,7 @@ pub fn close_swig_v1(
     }
 
     // Calculate rent for closed account (1 byte for discriminator)
-    let closed_account_rent = rent.minimum_balance(1);
+    let closed_account_rent = crate::util::rent::minimum_balance(&rent, 1);
 
     // Transfer excess lamports to destination, keeping rent for 1 byte
     let lamports_to_transfer = swig_lamports.saturating_sub(closed_account_rent);
@@ -202,4 +240,52 @@ pub fn close_swig_v1(
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn assert_invalid_destination(
+        destination: &Pubkey,
+        swig: &Pubkey,
+        swig_wallet_address: &Pubkey,
+    ) {
+        assert!(matches!(
+            validate_close_destination(destination, true, swig, swig_wallet_address, None),
+            Err(ProgramError::Custom(code))
+                if code == SwigError::InvalidRentClaimerDestination as u32
+        ));
+    }
+
+    #[test]
+    fn close_destination_rejects_zero_pubkey_without_configured_claimer() {
+        assert_invalid_destination(&[0u8; 32], &[1u8; 32], &[2u8; 32]);
+    }
+
+    #[test]
+    fn close_destination_rejects_swig_without_configured_claimer() {
+        let swig = [1u8; 32];
+        assert_invalid_destination(&swig, &swig, &[2u8; 32]);
+    }
+
+    #[test]
+    fn close_destination_rejects_wallet_address_without_configured_claimer() {
+        let wallet = [2u8; 32];
+        assert_invalid_destination(&wallet, &[1u8; 32], &wallet);
+    }
+
+    #[test]
+    fn close_destination_allows_safe_external_destination_without_configured_claimer() {
+        assert!(validate_close_destination(&[3u8; 32], true, &[1u8; 32], &[2u8; 32], None).is_ok());
+    }
+
+    #[test]
+    fn close_destination_rejects_readonly_account() {
+        assert!(matches!(
+            validate_close_destination(&[3u8; 32], false, &[1u8; 32], &[2u8; 32], None),
+            Err(ProgramError::Custom(code))
+                if code == SwigError::InvalidRentClaimerDestination as u32
+        ));
+    }
 }

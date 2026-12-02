@@ -47,6 +47,10 @@ pub enum SwigInstruction {
 
     /// Removes an authority from the wallet.
     ///
+    /// Blocked while the role holds an active authorization lock. Once its
+    /// locks are all inactive (expired or captured to zero), the removal also
+    /// prunes them, refunding their rent with the role's.
+    ///
     /// Required accounts:
     /// 1. `[writable, signer]` Swig wallet account
     /// 2. `[writable, signer]` Payer account
@@ -144,6 +148,11 @@ pub enum SwigInstruction {
     /// - Authority payload with offset and length
     /// Additional accounts may be required for CPI calls.
     ///
+    /// Active authorization locks held by other roles bound how far each
+    /// writable locked account may fall. The signing role's own locks do not
+    /// restrict it; its net outflow from a locked account captures (lowers)
+    /// those locks, which SignV2 writes back to the Swig account.
+    ///
     /// Required accounts:
     /// 1. `[writable]` Swig wallet account
     /// 2. `[writable, signer]` Swig wallet address account
@@ -184,10 +193,18 @@ pub enum SwigInstruction {
     /// 2. `[writable]` Swig wallet address account (destination)
     /// 3. `[writable, signer]` Payer account
     /// 4. System program account
+    /// 5. Optional authority context: signer for Ed25519, instructions sysvar
+    ///    for Secp256r1/ProgramExec, or program-ID sentinel for Secp256k1
+    /// 6. Optional `(source, destination, token_program)` account triples
+    ///
+    /// Legacy Secp256k1 clients may omit account 5. Canonical builders always
+    /// include it so the SPL migration tail begins at a stable index. Shank
+    /// optional-account clients must use the program ID as the sentinel.
     #[account(0, writable, name="swig", desc="the swig smart wallet (source)")]
     #[account(1, writable, name="swig_wallet_address", desc="the swig wallet address (destination)")]
     #[account(2, writable, signer, name="payer", desc="the payer")]
     #[account(3, name="system_program", desc="the system program")]
+    #[account(4, optional, name="authority_context", desc="authority context; use the program ID sentinel when omitted")]
     TransferAssetsV1 = 13,
 
     /// Closes a single token account owned by the swig wallet.
@@ -227,4 +244,192 @@ pub enum SwigInstruction {
     #[account(2, writable, name="destination", desc="destination for SOL and rent")]
     #[account(3, name="system_program", desc="the system program")]
     CloseSwigV1 = 15,
+
+    /// Replaces a role's signer while preserving its type and permissions.
+    ///
+    /// Required accounts:
+    /// 1. `[writable]` Swig wallet account
+    ///
+    /// Additional authority-specific accounts follow the Swig account. An
+    /// Ed25519 or session authority supplies its signer account. Secp256r1 and
+    /// ProgramExec authorities supply the instructions sysvar. ProgramExec also
+    /// supplies the Swig wallet address.
+    #[account(0, writable, name="swig", desc="the swig smart wallet")]
+    ReplaceAuthorityV1 = 16,
+
+    /// Sets an immutable rent claimer for this swig wallet.
+    ///
+    /// Required accounts:
+    /// 1. `[writable]` Swig wallet account
+    /// 2. `[writable, signer]` Payer account
+    /// 3. System program account
+    #[account(0, writable, name="swig", desc="the swig smart wallet")]
+    #[account(1, writable, signer, name="payer", desc="the payer")]
+    #[account(2, name="system_program", desc="the system program")]
+    SetRentClaimerV1 = 17,
+
+    /// Creates a new V2 sub-account.
+    ///
+    /// Required accounts:
+    /// 1. `[writable]` Swig wallet account
+    /// 2. `[writable, signer]` Payer account for rent
+    /// 3. `[writable]` V2 sub-account state account to create
+    /// 4. `[writable]` V2 sub-account asset account to create
+    /// 5. System program account
+    #[account(0, writable, name="swig", desc="the swig smart wallet")]
+    #[account(1, writable, signer, name="payer", desc="the payer")]
+    #[account(2, writable, name="sub_account_state", desc="the v2 sub account state account to create")]
+    #[account(3, writable, name="sub_account", desc="the v2 sub account asset account to create")]
+    #[account(4, name="system_program", desc="the system program")]
+    CreateSubAccountV2 = 18,
+
+    /// Toggles the enabled kill-switch on a V2 sub-account.
+    ///
+    /// Required accounts:
+    /// 1. `[writable]` Swig wallet account
+    /// 2. `[writable, signer]` Payer account
+    /// 3. `[writable]` V2 sub-account state account
+    #[account(0, writable, name="swig", desc="the swig smart wallet")]
+    #[account(1, writable, signer, name="payer", desc="the payer")]
+    #[account(2, writable, name="sub_account_state", desc="the v2 sub account state account to toggle")]
+    ToggleSubAccountV2 = 19,
+
+    /// Signs and executes a transaction as a V2 sub-account asset account.
+    ///
+    /// Swig is writable because Secp authorities record their signature odometer
+    /// in the swig account during authentication.
+    ///
+    /// Required accounts:
+    /// 1. `[writable]` Swig wallet account
+    /// 2. V2 sub-account state account
+    /// 3. `[writable]` V2 sub-account asset account (CPI signer)
+    /// 4. System program account
+    #[account(0, writable, name="swig", desc="the swig smart wallet")]
+    #[account(1, name="sub_account_state", desc="the v2 sub account state account")]
+    #[account(2, writable, name="sub_account", desc="the v2 sub account asset account")]
+    #[account(3, name="system_program", desc="the system program")]
+    SubAccountSignV2 = 20,
+
+    /// Withdraws assets from a V2 sub-account to the swig wallet address.
+    ///
+    /// Required accounts:
+    /// 1. `[writable]` Swig wallet account
+    /// 2. `[writable, signer]` Payer account
+    /// 3. V2 sub-account state account
+    /// 4. `[writable]` V2 sub-account asset account (source)
+    /// 5. `[writable]` Swig wallet address account (destination)
+    /// 6. `[name]` authority context (signer for Ed25519, sysvar for Secp256r1, placeholder for Secp256k1)
+    /// 7. System program account
+    #[account(0, writable, name="swig", desc="the swig smart wallet")]
+    #[account(1, writable, signer, name="payer", desc="the payer")]
+    #[account(2, name="sub_account_state", desc="the v2 sub account state account")]
+    #[account(3, writable, name="sub_account", desc="the v2 sub account asset account to withdraw from")]
+    #[account(4, writable, name="swig_wallet_address", desc="the swig wallet address (destination)")]
+    #[account(5, name="authority_context", desc="authority context: signer for Ed25519, sysvar for Secp256r1, or placeholder for Secp256k1")]
+    #[account(6, name="system_program", desc="the system program")]
+    WithdrawFromSubAccountV2 = 21,
+
+    /// Closes a disabled V1 sub-account. Operational SOL returns to the Swig
+    /// wallet address; rent returns to the configured rent claimer, or to the
+    /// wallet when no claimer is configured. Token accounts and other positions
+    /// controlled by the child PDA must be closed first.
+    ///
+    /// Required accounts:
+    /// 1. `[writable]` Swig wallet account
+    /// 2. `[writable, signer]` Payer for legacy count-tail initialization
+    /// 3. `[writable]` V1 sub-account asset PDA
+    /// 4. `[writable]` Swig wallet address PDA
+    /// 5. `[writable, optional]` Configured rent claimer. Use the program ID
+    ///    placeholder when no claimer is configured.
+    /// 6. System program
+    #[account(0, writable, name="swig", desc="the swig smart wallet")]
+    #[account(1, writable, signer, name="payer", desc="payer for legacy count initialization")]
+    #[account(2, writable, name="sub_account", desc="the v1 sub account asset PDA")]
+    #[account(3, writable, name="swig_wallet_address", desc="the swig wallet address destination")]
+    #[account(4, writable, optional, name="rent_claimer_destination", desc="the configured rent claimer; omit when unset")]
+    #[account(5, name="system_program", desc="the system program")]
+    CloseSubAccountV1 = 22,
+
+    /// Closes a disabled V2 sub-account state/asset PDA pair. Operational SOL
+    /// returns to the Swig wallet address; each account's rent reserve returns
+    /// to the configured rent claimer, or to the wallet when no claimer is
+    /// configured. Token accounts and other positions controlled by the asset
+    /// PDA must be closed first.
+    ///
+    /// Required accounts:
+    /// 1. `[writable]` Swig wallet account
+    /// 2. `[writable, signer]` Payer for legacy count-tail initialization
+    /// 3. `[writable]` V2 sub-account state PDA
+    /// 4. `[writable]` V2 sub-account asset PDA
+    /// 5. `[writable]` Swig wallet address PDA
+    /// 6. `[writable, optional]` Configured rent claimer. Use the program ID
+    ///    placeholder when no claimer is configured.
+    /// 7. System program
+    #[account(0, writable, name="swig", desc="the swig smart wallet")]
+    #[account(1, writable, signer, name="payer", desc="payer for legacy count initialization")]
+    #[account(2, writable, name="sub_account_state", desc="the v2 sub account state PDA")]
+    #[account(3, writable, name="sub_account", desc="the v2 sub account asset PDA")]
+    #[account(4, writable, name="swig_wallet_address", desc="the swig wallet address destination")]
+    #[account(5, writable, optional, name="rent_claimer_destination", desc="the configured rent claimer; omit when unset")]
+    #[account(6, name="system_program", desc="the system program")]
+    CloseSubAccountV2 = 23,
+
+    /// Activates a reserved wallet from its canonical binary package.
+    /// Data is opcode:u16 LE followed by the 99/100-byte package.
+    #[account(0, writable, name="swig", desc="the reserved config PDA")]
+    #[account(1, writable, signer, name="payer", desc="the external rent payer")]
+    #[account(2, writable, name="swig_wallet_address", desc="the deposit PDA")]
+    #[account(3, name="system_program", desc="the system program")]
+    CreateReservedV1 = 24,
+
+    /// Reserves part of one wallet asset account until an expiry slot, like a
+    /// card authorization hold.
+    ///
+    /// While active, every other role (`All` included) may spend only the
+    /// account's balance minus the locks it does not hold. The creating role
+    /// may spend the reserved funds; SignV2 captures its locks by the
+    /// account's net outflow, and a lock captured to zero becomes inactive.
+    /// A limited role may lock at most what its limits would let it spend;
+    /// limits are charged when the funds are spent, not when they are locked.
+    /// Only the creating role may release the lock before it expires.
+    ///
+    /// Required accounts:
+    /// 1. `[writable]` Swig wallet account
+    /// 2. Swig wallet address PDA
+    /// 3. `[writable, signer]` Payer for the lock's rent
+    /// 4. System program account
+    /// 5. Asset account: the swig wallet address for native SOL, or a token
+    ///    account owned by it
+    /// 6. Token mint (trailing; required for Token-2022 asset accounts)
+    ///
+    /// Authority accounts follow. The config and wallet address come first so
+    /// ProgramExec authorities can bind to them.
+    #[account(0, writable, name="swig", desc="the swig smart wallet")]
+    #[account(1, name="swig_wallet_address", desc="the swig wallet address")]
+    #[account(2, writable, signer, name="payer", desc="the payer")]
+    #[account(3, name="system_program", desc="the system program")]
+    #[account(4, name="asset_account", desc="the wallet address or token account to lock")]
+    AddAuthorizationLockV1 = 25,
+
+    /// Releases an authorization lock. The creating role may release its own
+    /// lock at any time; once expired or fully captured, a role with All,
+    /// AllButManageAuthority, ManageAuthority, or ManageAuthorizationLocks may
+    /// remove it. Rent returns
+    /// to the configured rent claimer, or to the payer when none is set.
+    ///
+    /// Required accounts:
+    /// 1. `[writable]` Swig wallet account
+    /// 2. Swig wallet address PDA
+    /// 3. `[writable, signer]` Payer, and the refund destination without a
+    ///    rent claimer
+    /// 4. System program account
+    /// 5. `[writable]` Configured rent claimer (trailing; required when one is set)
+    ///
+    /// Authority accounts follow. The config and wallet address come first so
+    /// ProgramExec authorities can bind to them.
+    #[account(0, writable, name="swig", desc="the swig smart wallet")]
+    #[account(1, name="swig_wallet_address", desc="the swig wallet address")]
+    #[account(2, writable, signer, name="payer", desc="the payer")]
+    #[account(3, name="system_program", desc="the system program")]
+    RemoveAuthorizationLockV1 = 26,
 }

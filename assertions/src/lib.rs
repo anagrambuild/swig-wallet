@@ -1,9 +1,11 @@
 #[cfg(target_os = "solana")]
+use pinocchio::pubkey::create_program_address;
+#[cfg(target_os = "solana")]
 use pinocchio::syscalls::{sol_curve_validate_point, sol_get_stack_height, sol_memcmp_};
 use pinocchio::{
     account_info::AccountInfo,
     program_error::ProgramError,
-    pubkey::{create_program_address, find_program_address, Pubkey},
+    pubkey::{find_program_address, Pubkey},
     ProgramResult,
 };
 use pinocchio_pubkey::declare_id;
@@ -51,11 +53,9 @@ macro_rules! sol_assert_return {
   ($func_name:ident, $return_type:ty, $($param:ident: $type:ty),* $(,)? | $check:expr) => {
       #[inline(always)]
       pub fn $func_name<E: Into<ProgramError>>($($param: $type,)* error: E) -> Result<$return_type, ProgramError> {
-          if $check.is_some() {
-              Ok($check.unwrap())
-          } else {
-            //need this branch to avoid the msg when we run into
-              Err(error.into())
+          match $check {
+              Some(value) => Ok(value),
+              None => Err(error.into()),
           }
       }
   };
@@ -95,7 +95,11 @@ sol_assert_return!(check_any_pda, u8, seeds: &[&[u8]], target_key: &Pubkey, prog
 });
 
 sol_assert_return!(check_self_pda, u8, seeds: &[&[u8]], target_key: &Pubkey | {
+#[cfg(target_os = "solana")]
 let pda = create_program_address(seeds, &crate::ID)?;
+#[cfg(not(target_os = "solana"))]
+let pda = solana_pubkey::Pubkey::create_program_address(seeds, &solana_pubkey::Pubkey::new_from_array(crate::ID))
+    .map_err(|_| ProgramError::InvalidSeeds)?.to_bytes();
 if sol_assert_bytes_eq(pda.as_ref(), target_key.as_ref(), 32) {
   Some(seeds[seeds.len()-1][0])
 } else {
@@ -148,6 +152,13 @@ sol_assert!(check_zero_lamports, account: &AccountInfo |
 
 sol_assert!(check_stack_height, expected: u64 |
       get_stack_height(expected)
+);
+
+sol_assert!(check_top_level_or_signers, accounts: &[AccountInfo], signers: &[[u8; 32]] |
+    get_stack_height(1)
+        || accounts.iter().any(|account| {
+            account.is_signer() && signers.contains(account.key())
+        })
 );
 
 sol_assert!(check_zero_data, account: &AccountInfo |

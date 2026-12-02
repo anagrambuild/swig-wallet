@@ -23,25 +23,47 @@ use crate::{
     Discriminator, IntoBytes, SwigStateError, Transmutable, TransmutableMut,
 };
 
-/// Generates the seeds for a Swig account.
+/// Generates config seeds for the legacy `swig` namespace only.
+/// For an existing config of either namespace, use [`config_seeds`].
 #[inline(always)]
 pub fn swig_account_seeds(id: &[u8]) -> [&[u8]; 2] {
     [b"swig".as_ref(), id]
 }
 
-/// Generates the seeds for a Swig account with bump seed.
+/// Generates legacy config seeds with a bump. See [`config_seeds`] for stored
+/// configs.
 #[inline(always)]
 pub fn swig_account_seeds_with_bump<'a>(id: &'a [u8], bump: &'a [u8]) -> [&'a [u8]; 3] {
     [b"swig".as_ref(), id, bump]
 }
 
-/// Creates a signer seeds array for a Swig account.
+/// Creates legacy config signer seeds. See [`config_seeds`] for stored configs.
 pub fn swig_account_signer<'a>(id: &'a [u8], bump: &'a [u8; 1]) -> [Seed<'a>; 3] {
     [
         b"swig".as_ref().into(),
         id.as_ref().into(),
         bump.as_ref().into(),
     ]
+}
+
+/// Loads `[prefix, id, bump]` from a config's header and strictly validated
+/// tail. An absent prefix entry means `swig`; reserved configs store their
+/// commitment in `id`. The ID alone cannot identify the config's namespace or
+/// address.
+///
+/// Programs can use these seeds for signing; clients and indexers can pass them
+/// to their public-key library's `create_program_address` with the program ID.
+/// Callers must separately verify the account owner and derived address.
+pub fn config_seeds(account_data: &[u8]) -> Result<[&[u8]; 3], ProgramError> {
+    if account_data.first() != Some(&(Discriminator::SwigConfigAccount as u8)) {
+        return Err(ProgramError::InvalidAccountData);
+    }
+    let parts = Swig::split_parts(account_data)?;
+    Ok([
+        crate::tail::config_seed_prefix::read(parts.tail)?,
+        &parts.state.id,
+        core::slice::from_ref(&parts.state.bump),
+    ])
 }
 
 /// Generates the seeds for a Swig wallet address account.
@@ -94,6 +116,88 @@ pub fn sub_account_signer<'a>(
         b"sub-account".as_ref().into(),
         swig_id.into(),
         role_id.into(),
+        bump.as_ref().into(),
+    ]
+}
+
+/// Generates seeds for V2 state bound to the parent config public key.
+/// The address-specific namespace excludes legacy ID-derived state.
+///
+/// `id_le` is the little-endian `subacc_id`. It is typed as a fixed 4-byte
+/// array so a wrong-length seed is a compile error rather than a silently
+/// different PDA.
+#[inline(always)]
+pub fn sub_account_v2_state_seeds<'a>(swig_address: &'a [u8], id_le: &'a [u8; 4]) -> [&'a [u8]; 3] {
+    [
+        b"sub-account-v2-state-address".as_ref(),
+        swig_address,
+        id_le,
+    ]
+}
+
+/// Generates the seeds for a V2 sub-account state account with bump seed.
+#[inline(always)]
+pub fn sub_account_v2_state_seeds_with_bump<'a>(
+    swig_address: &'a [u8],
+    id_le: &'a [u8; 4],
+    bump: &'a [u8; 1],
+) -> [&'a [u8]; 4] {
+    [
+        b"sub-account-v2-state-address".as_ref(),
+        swig_address,
+        id_le,
+        bump,
+    ]
+}
+
+/// Creates a signer seeds array for a V2 sub-account state account.
+pub fn sub_account_v2_state_signer<'a>(
+    swig_address: &'a [u8],
+    id_le: &'a [u8; 4],
+    bump: &'a [u8; 1],
+) -> [Seed<'a>; 4] {
+    [
+        b"sub-account-v2-state-address".as_ref().into(),
+        swig_address.into(),
+        id_le.as_ref().into(),
+        bump.as_ref().into(),
+    ]
+}
+
+/// Generates seeds for a V2 asset account bound to the parent config public key.
+///
+/// `id_le` is the little-endian `subacc_id`, typed as a fixed 4-byte array for
+/// the same reason as [`sub_account_v2_state_seeds`].
+#[inline(always)]
+pub fn sub_account_v2_asset_seeds<'a>(swig_address: &'a [u8], id_le: &'a [u8; 4]) -> [&'a [u8]; 3] {
+    [b"sub-account-v2-address".as_ref(), swig_address, id_le]
+}
+
+/// Generates the seeds for a V2 sub-account asset account with bump seed.
+#[inline(always)]
+pub fn sub_account_v2_asset_seeds_with_bump<'a>(
+    swig_address: &'a [u8],
+    id_le: &'a [u8; 4],
+    bump: &'a [u8; 1],
+) -> [&'a [u8]; 4] {
+    [
+        b"sub-account-v2-address".as_ref(),
+        swig_address,
+        id_le,
+        bump,
+    ]
+}
+
+/// Creates a signer seeds array for a V2 sub-account asset account.
+pub fn sub_account_v2_asset_signer<'a>(
+    swig_address: &'a [u8],
+    id_le: &'a [u8; 4],
+    bump: &'a [u8; 1],
+) -> [Seed<'a>; 4] {
+    [
+        b"sub-account-v2-address".as_ref().into(),
+        swig_address.into(),
+        id_le.as_ref().into(),
         bump.as_ref().into(),
     ]
 }
@@ -238,7 +342,7 @@ impl<'a> SwigBuilder<'a> {
 
         while cursor < actions_data.len() {
             if cursor + Action::LEN > actions_data.len() {
-                break;
+                return Err(ProgramError::InvalidInstructionData);
             }
 
             let action_header =
@@ -250,13 +354,15 @@ impl<'a> SwigBuilder<'a> {
                 return Err(SwigStateError::InvalidAuthorityMustHaveAtLeastOneAction.into());
             }
 
-            cursor += action_len;
-            count += 1;
-
-            // Prevent overflow
-            if count == u8::MAX {
+            let action_data = &actions_data[cursor..cursor + action_len];
+            if !ActionLoader::validate_layout(action_header.permission()?, action_data)? {
                 return Err(ProgramError::InvalidInstructionData);
             }
+
+            cursor += action_len;
+            count = count
+                .checked_add(1)
+                .ok_or(ProgramError::InvalidInstructionData)?;
         }
 
         if count == 0 {
@@ -357,6 +463,27 @@ impl<'a> SwigBuilder<'a> {
             },
             _ => return Err(SwigStateError::InvalidAuthorityData.into()),
         };
+        if matches!(
+            authority_type,
+            AuthorityType::Secp256k1
+                | AuthorityType::Secp256k1Session
+                | AuthorityType::Secp256r1
+                | AuthorityType::Secp256r1Session
+        ) {
+            let identity = crate::authority::counter::SecpCounter {
+                authority_type,
+                public_key: self.role_buffer[auth_offset..auth_offset + 33]
+                    .try_into()
+                    .unwrap(),
+                counter: 0,
+            };
+            let counter = crate::authority::counter::inherited_counter(
+                &self.role_buffer[..cursor],
+                &identity,
+            )?;
+            self.role_buffer[auth_offset + 36..auth_offset + 40]
+                .copy_from_slice(&counter.to_le_bytes());
+        }
         let size = authority_length + actions_data.len();
         let boundary = cursor + Position::LEN + size;
         // add role to the end of the buffer
@@ -371,7 +498,6 @@ impl<'a> SwigBuilder<'a> {
         position.id = self.swig.role_counter;
         cursor += Position::LEN;
         cursor += authority_length;
-        // todo check actions for duplicates
         let mut action_cursor = 0;
         let actions_start_cursor_pos = cursor;
         for _i in 0..num_actions {
@@ -414,7 +540,9 @@ pub struct Swig {
     pub discriminator: u8,
     /// PDA bump seed
     pub bump: u8,
-    /// Unique identifier for this Swig account
+    /// Config seed: the caller's ID for legacy wallets, or the reservation
+    /// commitment for reserved wallets. This is not the config PDA; derive
+    /// that address with the prefix and bump from [`config_seeds`].
     pub id: [u8; 32],
     /// Number of roles in this account
     pub roles: u16,
@@ -422,7 +550,26 @@ pub struct Swig {
     pub role_counter: u32,
     /// Wallet address bump seed
     pub wallet_bump: u8,
-    pub _padding: [u8; 7],
+    pub _padding: [u8; 3],
+    /// Counter for generating unique V2 sub-account IDs.
+    ///
+    /// Occupies former padding, so the header stays 48 bytes and existing
+    /// accounts (whose padding is zeroed) read a counter of 0 with no migration.
+    pub sub_account_counter: u32,
+}
+
+/// Immutable split view of a Swig account buffer.
+pub struct SwigParts<'a> {
+    pub state: &'a Swig,
+    pub roles: &'a [u8],
+    pub tail: &'a [u8],
+}
+
+/// Mutable split view of a Swig account buffer.
+pub struct SwigPartsMut<'a> {
+    pub state: &'a mut Swig,
+    pub roles: &'a mut [u8],
+    pub tail: &'a mut [u8],
 }
 
 impl Swig {
@@ -435,76 +582,174 @@ impl Swig {
             roles: 0,
             role_counter: 0,
             wallet_bump,
-            _padding: [0; 7],
+            _padding: [0; 3],
+            sub_account_counter: 0,
         }
+    }
+
+    /// Returns the absolute end offset of the roles region in the full account buffer.
+    ///
+    /// Layout:
+    /// `[Swig::LEN header][roles bytes][optional tail bytes]`
+    pub fn roles_end_offset(account_data: &[u8]) -> Result<usize, ProgramError> {
+        if account_data.len() < Swig::LEN {
+            return Err(ProgramError::InvalidAccountData);
+        }
+
+        let state = unsafe { Swig::load_unchecked(&account_data[..Swig::LEN])? };
+        let roles_and_tail = &account_data[Swig::LEN..];
+        let mut cursor = 0usize;
+
+        for _ in 0..state.roles {
+            if cursor + Position::LEN > roles_and_tail.len() {
+                return Err(ProgramError::InvalidAccountData);
+            }
+
+            let position = unsafe {
+                Position::load_unchecked(&roles_and_tail[cursor..cursor + Position::LEN])?
+            };
+            let boundary = position.boundary() as usize;
+            if boundary < cursor + Position::LEN || boundary > roles_and_tail.len() {
+                return Err(ProgramError::InvalidAccountData);
+            }
+            cursor = boundary;
+        }
+
+        Ok(Swig::LEN + cursor)
+    }
+
+    /// Splits a full account buffer into `[roles, tail]` slices.
+    pub fn split_roles_and_tail<'a>(
+        account_data: &'a [u8],
+    ) -> Result<(&'a [u8], &'a [u8]), ProgramError> {
+        let parts = Self::split_parts(account_data)?;
+        Ok((parts.roles, parts.tail))
+    }
+
+    /// Mutable variant of [`Self::split_roles_and_tail`].
+    pub fn split_roles_and_tail_mut<'a>(
+        account_data: &'a mut [u8],
+    ) -> Result<(&'a mut [u8], &'a mut [u8]), ProgramError> {
+        let parts = Self::split_parts_mut(account_data)?;
+        Ok((parts.roles, parts.tail))
+    }
+
+    /// Splits a full account buffer into typed header state + roles + tail.
+    pub fn split_parts<'a>(account_data: &'a [u8]) -> Result<SwigParts<'a>, ProgramError> {
+        let roles_end = Self::roles_end_offset(account_data)?;
+        let state = unsafe { Swig::load_unchecked(&account_data[..Swig::LEN])? };
+        let roles = &account_data[Swig::LEN..roles_end];
+        let tail = &account_data[roles_end..];
+        Ok(SwigParts { state, roles, tail })
+    }
+
+    /// Mutable variant of [`Self::split_parts`].
+    pub fn split_parts_mut<'a>(
+        account_data: &'a mut [u8],
+    ) -> Result<SwigPartsMut<'a>, ProgramError> {
+        let roles_end = Self::roles_end_offset(account_data)?;
+        let roles_len = roles_end - Swig::LEN;
+        let (swig_header, roles_and_tail) = account_data.split_at_mut(Swig::LEN);
+        let (roles, tail) = roles_and_tail.split_at_mut(roles_len);
+        let state = unsafe { Swig::load_mut_unchecked(swig_header)? };
+        Ok(SwigPartsMut { state, roles, tail })
     }
 
     /// Gets a mutable reference to a role by ID.
     pub fn get_mut_role(id: u32, roles: &mut [u8]) -> Result<Option<RoleMut<'_>>, ProgramError> {
-        let mut cursor = 0;
-        let mut found_offset = None;
-        let roles_len = roles.len();
-        if roles_len < Swig::LEN {
+        let Some(offset) = Self::find_role_offset(id, roles)? else {
+            return Ok(None);
+        };
+        Self::get_mut_role_at(offset, roles).map(Some)
+    }
+
+    /// Finds a role by ID, validating each position before following its boundary.
+    pub(crate) fn find_role_offset(id: u32, roles: &[u8]) -> Result<Option<usize>, ProgramError> {
+        let mut offset = 0;
+        while offset < roles.len() {
+            let pos_end = offset
+                .checked_add(Position::LEN)
+                .ok_or(ProgramError::InvalidAccountData)?;
+            let bytes = roles
+                .get(offset..pos_end)
+                .ok_or(ProgramError::InvalidAccountData)?;
+            // Position contains only integer fields; do not form a reference at an untrusted boundary.
+            let position = unsafe { (bytes.as_ptr() as *const Position).read_unaligned() };
+            let boundary = position.boundary() as usize;
+            if boundary < pos_end || boundary > roles.len() {
+                return Err(ProgramError::InvalidAccountData);
+            }
+            if position.id() == id {
+                return Ok(Some(offset));
+            }
+            offset = boundary;
+        }
+        Ok(None)
+    }
+
+    /// Loads a role at a validated position offset without walking preceding roles again.
+    #[inline(always)]
+    pub fn get_mut_role_at(offset: usize, roles: &mut [u8]) -> Result<RoleMut<'_>, ProgramError> {
+        if (roles.as_ptr() as usize).wrapping_add(offset) & (core::mem::align_of::<Position>() - 1)
+            != 0
+        {
             return Err(ProgramError::InvalidAccountData);
         }
-        for _i in 0..roles_len {
-            let offset = cursor + Position::LEN;
-            let position =
-                unsafe { Position::load_unchecked(roles.get_unchecked(cursor..offset))? };
-            if position.id() == id {
-                found_offset = Some(cursor);
-                break;
-            }
-            cursor = position.boundary() as usize;
+        let bytes = roles
+            .get_mut(offset..)
+            .ok_or(ProgramError::InvalidAccountData)?;
+        if bytes.len() < Position::LEN {
+            return Err(ProgramError::InvalidAccountData);
         }
-        if let Some(offset) = found_offset {
-            let (position, remaning) =
-                unsafe { roles[offset..].split_at_mut_unchecked(Position::LEN) };
-            let position = unsafe { Position::load_unchecked(position)? };
-            let authority_length = position.authority_length() as usize;
-            let (authority, actions) = unsafe { remaning.split_at_mut_unchecked(authority_length) };
-
-            let auth: &mut dyn AuthorityInfo = match position.authority_type()? {
-                AuthorityType::Ed25519 => unsafe {
-                    ED25519Authority::load_mut_unchecked(authority)?
-                },
-                AuthorityType::Ed25519Session => unsafe {
-                    Ed25519SessionAuthority::load_mut_unchecked(authority)?
-                },
-                AuthorityType::Secp256k1 => unsafe {
-                    Secp256k1Authority::load_mut_unchecked(authority)?
-                },
-                AuthorityType::Secp256k1Session => unsafe {
-                    Secp256k1SessionAuthority::load_mut_unchecked(authority)?
-                },
-                AuthorityType::Secp256r1 => unsafe {
-                    Secp256r1Authority::load_mut_unchecked(authority)?
-                },
-                AuthorityType::Secp256r1Session => unsafe {
-                    Secp256r1SessionAuthority::load_mut_unchecked(authority)?
-                },
-                AuthorityType::ProgramExec => unsafe {
-                    ProgramExecAuthority::load_mut_unchecked(authority)?
-                },
-                AuthorityType::ProgramExecSession => unsafe {
-                    ProgramExecSessionAuthority::load_mut_unchecked(authority)?
-                },
-                _ => return Err(ProgramError::InvalidAccountData),
-            };
-
-            let action_data_end =
-                position.boundary() as usize - (offset + Position::LEN + authority_length);
-            let (actions, _rest) = unsafe { actions.split_at_mut_unchecked(action_data_end) };
-            let role = RoleMut {
-                position,
-                authority: auth,
-                num_actions: position.num_actions() as u8,
-                actions,
-            };
-            return Ok(Some(role));
+        let (position, remaning) = bytes.split_at_mut(Position::LEN);
+        let position = unsafe { Position::load_unchecked(position)? };
+        let authority_length = position.authority_length() as usize;
+        let boundary = position.boundary() as usize;
+        let authority_type = position.authority_type()?;
+        if boundary < offset + Position::LEN + authority_length
+            || boundary - offset - Position::LEN > remaning.len()
+            || authority_length != crate::authority::authority_type_to_length(&authority_type)?
+        {
+            return Err(ProgramError::InvalidAccountData);
         }
+        let (authority, actions) = remaning.split_at_mut(authority_length);
 
-        Ok(None)
+        let auth: &mut dyn AuthorityInfo = match position.authority_type()? {
+            AuthorityType::Ed25519 => unsafe { ED25519Authority::load_mut_unchecked(authority)? },
+            AuthorityType::Ed25519Session => unsafe {
+                Ed25519SessionAuthority::load_mut_unchecked(authority)?
+            },
+            AuthorityType::Secp256k1 => unsafe {
+                Secp256k1Authority::load_mut_unchecked(authority)?
+            },
+            AuthorityType::Secp256k1Session => unsafe {
+                Secp256k1SessionAuthority::load_mut_unchecked(authority)?
+            },
+            AuthorityType::Secp256r1 => unsafe {
+                Secp256r1Authority::load_mut_unchecked(authority)?
+            },
+            AuthorityType::Secp256r1Session => unsafe {
+                Secp256r1SessionAuthority::load_mut_unchecked(authority)?
+            },
+            AuthorityType::ProgramExec => unsafe {
+                ProgramExecAuthority::load_mut_unchecked(authority)?
+            },
+            AuthorityType::ProgramExecSession => unsafe {
+                ProgramExecSessionAuthority::load_mut_unchecked(authority)?
+            },
+            _ => return Err(ProgramError::InvalidAccountData),
+        };
+
+        let action_data_end =
+            position.boundary() as usize - (offset + Position::LEN + authority_length);
+        let (actions, _rest) = unsafe { actions.split_at_mut_unchecked(action_data_end) };
+        let role = RoleMut {
+            position,
+            authority: auth,
+            num_actions: position.num_actions() as u8,
+            actions,
+        };
+        Ok(role)
     }
 }
 
@@ -537,14 +782,24 @@ impl<'a> SwigWithRoles<'a> {
             return Err(ProgramError::InvalidAccountData);
         }
 
+        let roles_end = Swig::roles_end_offset(bytes)?;
         let state = unsafe { Swig::load_unchecked(&bytes[..Swig::LEN])? };
-        let roles = &bytes[Swig::LEN..];
+        let roles = &bytes[Swig::LEN..roles_end];
 
         Ok(SwigWithRoles { state, roles })
     }
 
     /// Looks up a role ID by authority data.
     pub fn lookup_role_id(&'a self, authority_data: &'a [u8]) -> Result<Option<u32>, ProgramError> {
+        self.lookup_role_id_with_type(authority_data, None)
+    }
+
+    /// Finds the first matching role in the requested authority family.
+    pub fn lookup_role_id_with_type(
+        &self,
+        authority_data: &[u8],
+        requested: Option<AuthorityType>,
+    ) -> Result<Option<u32>, ProgramError> {
         let mut cursor = 0;
 
         for _i in 0..self.state.roles {
@@ -601,7 +856,10 @@ impl<'a> SwigWithRoles<'a> {
 
             // Check if this authority matches the provided data
             // The match_data method requires data of the correct length
-            if authority_data.len() >= 32 && authority.match_data(authority_data) {
+            if requested.map_or(true, |kind| kind == auth_type)
+                && authority_data.len() >= 32
+                && authority.match_data(authority_data)
+            {
                 return Ok(Some(position.id()));
             }
 
@@ -744,6 +1002,7 @@ mod tests {
     use crate::{
         action::{all::All, manage_authority::ManageAuthority, sol_limit::SolLimit, Actionable},
         authority::ed25519::ED25519Authority,
+        tail::{rent_claimer, SavedTail},
         Transmutable,
     };
 
@@ -2007,6 +2266,205 @@ mod tests {
             "Second role should not exist after removal"
         );
 
+        Ok(())
+    }
+
+    #[test]
+    fn test_add_role_with_tail_preserves_tail_bytes() -> Result<(), ProgramError> {
+        let (mut account_buffer, id, bump) = setup_precise_test_buffer(2, Action::LEN + 8);
+        let swig = Swig::new(id, bump, 0);
+        let mut builder = SwigBuilder::create(&mut account_buffer, swig)?;
+
+        let authority1 = ED25519Authority {
+            public_key: [8; 32],
+        };
+        let action_data = All {}.into_bytes()?;
+        let action = Action::new(
+            All::TYPE,
+            action_data.len() as u16,
+            Action::LEN as u32 + action_data.len() as u32,
+        );
+        let actions_data = [action.into_bytes()?, action_data].concat();
+        builder.add_role(
+            AuthorityType::Ed25519,
+            authority1.into_bytes()?,
+            &actions_data,
+        )?;
+        drop(builder);
+
+        let roles_end = Swig::roles_end_offset(&account_buffer)?;
+        account_buffer.truncate(roles_end);
+        let tail = rent_claimer::entry(&[42u8; 32]);
+        account_buffer.extend_from_slice(&tail);
+        let expected_tail = tail.to_vec();
+
+        let saved_tail = {
+            let (_, tail_slice) = Swig::split_roles_and_tail_mut(&mut account_buffer)?;
+            SavedTail::take(tail_slice)?
+        };
+
+        let role_size = Position::LEN + ED25519Authority::LEN + actions_data.len();
+        let old_len = account_buffer.len();
+        let new_len = old_len + role_size;
+        account_buffer.resize(new_len, 0);
+        saved_tail.restore(&mut account_buffer)?;
+
+        {
+            let (swig_header, roles_and_tail) = account_buffer.split_at_mut(Swig::LEN);
+            let roles_capacity_len = roles_and_tail.len() - saved_tail.len();
+            let (roles_capacity, _) = roles_and_tail.split_at_mut(roles_capacity_len);
+            let swig = unsafe { Swig::load_mut_unchecked(swig_header)? };
+            let mut builder = SwigBuilder {
+                role_buffer: roles_capacity,
+                swig,
+            };
+            let authority2 = ED25519Authority {
+                public_key: [9; 32],
+            };
+            builder.add_role(
+                AuthorityType::Ed25519,
+                authority2.into_bytes()?,
+                &actions_data,
+            )?;
+        }
+        saved_tail.restore(&mut account_buffer)?;
+
+        let (_, tail_after) = Swig::split_roles_and_tail(&account_buffer)?;
+        assert_eq!(tail_after, expected_tail.as_slice());
+        assert_eq!(SwigWithRoles::from_bytes(&account_buffer)?.state.roles, 2);
+        Ok(())
+    }
+
+    #[test]
+    fn test_strict_parser_rejects_alignment_padding_gap() -> Result<(), ProgramError> {
+        // Build a swig account with one role whose boundary is intentionally
+        // non-8-aligned, so a realloc that rounds the account size up to 8-byte
+        // alignment leaves a zero-padding gap after the tail. Under the strict v1
+        // contract that padded tail is an invalid layout and must be rejected.
+        let mut account_buffer = vec![0u8; Swig::LEN + 128];
+        let mut swig = Swig::new([3u8; 32], 255, 0);
+        swig.roles = 1;
+        swig.role_counter = 1;
+        account_buffer[..Swig::LEN].copy_from_slice(swig.into_bytes()?);
+
+        let role_boundary = Position::LEN + 9;
+        {
+            let position = unsafe {
+                Position::load_mut_unchecked(
+                    &mut account_buffer[Swig::LEN..Swig::LEN + Position::LEN],
+                )?
+            };
+            position.authority_type = AuthorityType::Ed25519 as u16;
+            position.authority_length = 1;
+            position.num_actions = 1;
+            position.boundary = role_boundary as u32;
+            position.id = 0;
+        }
+
+        let roles_end = Swig::roles_end_offset(&account_buffer)?;
+        account_buffer.truncate(roles_end);
+        let claimer = [66u8; 32];
+        let tail = rent_claimer::entry(&claimer);
+        account_buffer.extend_from_slice(&tail);
+
+        let saved_tail = {
+            let (_, tail_slice) = Swig::split_roles_and_tail_mut(&mut account_buffer)?;
+            SavedTail::take(tail_slice)?
+        };
+
+        // Simulate a growth realloc that rounds up to alignment and leaves stale bytes.
+        let grown_size = account_buffer
+            .len()
+            .checked_add(3)
+            .ok_or(ProgramError::InvalidAccountData)?;
+        let padded_size =
+            core::alloc::Layout::from_size_align(grown_size, core::mem::size_of::<u64>())
+                .map_err(|_| ProgramError::InvalidAccountData)?
+                .pad_to_align()
+                .size();
+        account_buffer.resize(padded_size, 0xAB);
+
+        // New handler flow: zero from roles_end onward, then restore tail flush at roles_end.
+        let roles_end = Swig::roles_end_offset(&account_buffer)?;
+        account_buffer[roles_end..].fill(0);
+        saved_tail.restore_at(&mut account_buffer, roles_end)?;
+
+        let parts = Swig::split_parts(&account_buffer)?;
+        // The tail region is one entry plus alignment padding, i.e. longer than a
+        // single entry, so the strict parser must fail closed rather than accept it.
+        assert!(parts.tail.len() > rent_claimer::ENTRY_LEN);
+        match rent_claimer::read_strict(parts.tail) {
+            Ok(_) => panic!("strict parser must reject a padded tail"),
+            Err(err) => assert_eq!(
+                err,
+                ProgramError::Custom(SwigStateError::InvalidRentClaimerLayout as u32)
+            ),
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_remove_role_with_tail_preserves_tail_bytes() -> Result<(), ProgramError> {
+        let (mut account_buffer, id, bump) = setup_precise_test_buffer(3, Action::LEN + 8);
+        let swig = Swig::new(id, bump, 0);
+        let mut builder = SwigBuilder::create(&mut account_buffer, swig)?;
+
+        let action_data = All {}.into_bytes()?;
+        let action = Action::new(
+            All::TYPE,
+            action_data.len() as u16,
+            Action::LEN as u32 + action_data.len() as u32,
+        );
+        let actions_data = [action.into_bytes()?, action_data].concat();
+        let authority1 = ED25519Authority {
+            public_key: [10; 32],
+        };
+        let authority2 = ED25519Authority {
+            public_key: [11; 32],
+        };
+        builder.add_role(
+            AuthorityType::Ed25519,
+            authority1.into_bytes()?,
+            &actions_data,
+        )?;
+        builder.add_role(
+            AuthorityType::Ed25519,
+            authority2.into_bytes()?,
+            &actions_data,
+        )?;
+        drop(builder);
+
+        let roles_end = Swig::roles_end_offset(&account_buffer)?;
+        account_buffer.truncate(roles_end);
+        let tail = rent_claimer::entry(&[24u8; 32]);
+        account_buffer.extend_from_slice(&tail);
+        let expected_tail = tail.to_vec();
+
+        let saved_tail = {
+            let (_, tail_slice) = Swig::split_roles_and_tail_mut(&mut account_buffer)?;
+            SavedTail::take(tail_slice)?
+        };
+
+        let removed = {
+            let (swig_header, roles_and_tail) = account_buffer.split_at_mut(Swig::LEN);
+            let roles_len = roles_and_tail.len() - saved_tail.len();
+            let (roles, _) = roles_and_tail.split_at_mut(roles_len);
+            let swig = unsafe { Swig::load_mut_unchecked(swig_header)? };
+            let mut builder = SwigBuilder {
+                role_buffer: roles,
+                swig,
+            };
+            builder.remove_role(1)?
+        };
+
+        let old_len = account_buffer.len();
+        let new_len = old_len - removed.1;
+        account_buffer.resize(new_len, 0);
+        saved_tail.restore(&mut account_buffer)?;
+
+        let (_, tail_after) = Swig::split_roles_and_tail(&account_buffer)?;
+        assert_eq!(tail_after, expected_tail.as_slice());
+        assert_eq!(SwigWithRoles::from_bytes(&account_buffer)?.state.roles, 1);
         Ok(())
     }
 }

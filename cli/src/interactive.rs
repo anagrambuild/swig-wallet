@@ -11,13 +11,9 @@ use openssl::{
     ec::{EcGroup, EcKey, EcPoint, PointConversionForm},
     nid::Nid,
 };
-use solana_sdk::{
-    pubkey::Pubkey,
-    signature::Keypair,
-    signer::Signer,
-    system_instruction::{self, transfer},
-};
+use solana_sdk::{pubkey::Pubkey, signature::Keypair, signer::Signer};
 use solana_secp256r1_program;
+use solana_system_interface::instruction::{self, transfer};
 use swig_sdk::{
     authority::{
         ed25519::CreateEd25519SessionAuthority, secp256k1::CreateSecp256k1SessionAuthority,
@@ -30,7 +26,7 @@ use swig_sdk::{
     Secp256k1SessionClientRole, SwigError, SwigWallet,
 };
 
-use crate::SwigCliContext;
+use crate::{commands::print_authorization_locks, SwigCliContext};
 
 pub fn run_interactive_mode(ctx: &mut SwigCliContext) -> Result<()> {
     println!(
@@ -50,6 +46,7 @@ pub fn run_interactive_mode(ctx: &mut SwigCliContext) -> Result<()> {
                 "Transfer",
                 "Switch Authority",
                 "Sub Accounts",
+                "Authorization Locks",
                 "Exit",
             ]
         };
@@ -75,7 +72,8 @@ pub fn run_interactive_mode(ctx: &mut SwigCliContext) -> Result<()> {
                 4 => transfer_interactive(ctx)?,
                 5 => switch_authority_interactive(ctx)?,
                 6 => sub_accounts_interactive(ctx)?,
-                7 => break,
+                7 => authorization_locks_interactive(ctx)?,
+                8 => break,
                 _ => unreachable!(),
             }
         }
@@ -474,6 +472,7 @@ fn update_authority_interactive(ctx: &mut SwigCliContext) -> Result<()> {
                 "Stake All",
                 "All But Manage Authority",
                 "Program Curated",
+                "Manage Authorization Locks",
             ];
 
             let mut selected_types = Vec::new();
@@ -530,6 +529,9 @@ fn update_authority_interactive(ctx: &mut SwigCliContext) -> Result<()> {
                     11 => Permission::StakeAll,
                     12 => Permission::AllButManageAuthority,
                     13 => Permission::ProgramCurated,
+                    14 => Permission::ManageAuthorizationLocks {
+                        max_duration_slots: 0,
+                    },
                     _ => unreachable!(),
                 };
 
@@ -855,6 +857,7 @@ pub fn get_permissions_interactive() -> Result<Vec<Permission>> {
         "Sub Account (Sub-account management)",
         "Stake (Stake management permissions)",
         "Stake All (All stake management permissions)",
+        "Manage Authorization Locks (Reserve funds within this role's own limits)",
     ];
 
     let mut permissions = Vec::new();
@@ -1037,7 +1040,7 @@ pub fn get_permissions_interactive() -> Result<Vec<Permission>> {
                     .interact()?;
 
                 let (limit, window) = if has_limit {
-                    let limit: u64 = Input::with_theme(&ColorfulTheme::default())
+                    let limit: u128 = Input::with_theme(&ColorfulTheme::default())
                         .with_prompt("Enter transfer limit amount")
                         .interact_text()?;
 
@@ -1069,6 +1072,19 @@ pub fn get_permissions_interactive() -> Result<Vec<Permission>> {
                 recurring: None,
             },
             13 => Permission::StakeAll,
+            14 => {
+                let max_duration_slots: u64 = Input::with_theme(&ColorfulTheme::default())
+                    .with_prompt("Enter maximum lock duration in slots")
+                    .validate_with(|value: &u64| {
+                        if *value == 0 {
+                            Err("Duration must be greater than zero")
+                        } else {
+                            Ok(())
+                        }
+                    })
+                    .interact_text()?;
+                Permission::ManageAuthorizationLocks { max_duration_slots }
+            },
             _ => unreachable!(),
         };
 
@@ -1120,6 +1136,72 @@ pub fn sub_accounts_interactive(ctx: &mut SwigCliContext) -> Result<()> {
     Ok(())
 }
 
+pub fn authorization_locks_interactive(ctx: &mut SwigCliContext) -> Result<()> {
+    println!("\n{}", "Authorization Locks...".bright_blue().bold());
+
+    let actions = vec![
+        "List active locks",
+        "List all locks (including expired)",
+        "Lock SOL",
+        "Lock tokens",
+        "Release or prune a lock",
+        "Exit",
+    ];
+
+    let selection = Select::with_theme(&ColorfulTheme::default())
+        .with_prompt("Choose an action")
+        .items(&actions)
+        .default(0)
+        .interact()?;
+
+    let wallet = ctx.wallet.as_mut().unwrap();
+    match selection {
+        0 => print_authorization_locks(wallet, false)?,
+        1 => print_authorization_locks(wallet, true)?,
+        2 | 3 => {
+            let mint = if selection == 3 {
+                let mint_str: String = Input::with_theme(&ColorfulTheme::default())
+                    .with_prompt("Enter token mint address")
+                    .interact_text()?;
+                Some(Pubkey::from_str(&mint_str)?)
+            } else {
+                None
+            };
+            let amount: u64 = Input::with_theme(&ColorfulTheme::default())
+                .with_prompt(if mint.is_some() {
+                    "Enter amount to lock (token base units)"
+                } else {
+                    "Enter amount to lock (in lamports)"
+                })
+                .interact_text()?;
+            let duration: u64 = Input::with_theme(&ColorfulTheme::default())
+                .with_prompt("Enter lock duration in slots")
+                .interact_text()?;
+            let expiry_slot = wallet.get_current_slot()? + duration;
+            let signature = match mint {
+                Some(mint) => wallet.add_token_authorization_lock(&mint, amount, expiry_slot)?,
+                None => wallet.add_sol_authorization_lock(amount, expiry_slot)?,
+            };
+            println!(
+                "Authorization lock created, expiring at slot {}",
+                expiry_slot
+            );
+            println!("Signature: {}", signature);
+        },
+        4 => {
+            let lock_id: u32 = Input::with_theme(&ColorfulTheme::default())
+                .with_prompt("Enter lock ID")
+                .interact_text()?;
+            let signature = wallet.remove_authorization_lock(lock_id)?;
+            println!("Authorization lock {} removed", lock_id);
+            println!("Signature: {}", signature);
+        },
+        5 => {},
+        _ => unreachable!(),
+    }
+    Ok(())
+}
+
 fn create_sub_account_interactive(ctx: &mut SwigCliContext) -> Result<()> {
     println!("\n{}", "Checking for sub-account...".bright_blue().bold());
 
@@ -1149,7 +1231,8 @@ fn transfer_from_sub_account_interactive(ctx: &mut SwigCliContext) -> Result<()>
         .interact_text()?;
     let sub_account = ctx.wallet.as_mut().unwrap().get_sub_account()?;
     if let Some(sub_account) = sub_account {
-        let transfer_ix = system_instruction::transfer(&sub_account, &recipient, amount);
+        let transfer_ix =
+            solana_system_interface::instruction::transfer(&sub_account, &recipient, amount);
 
         let signature = ctx
             .wallet

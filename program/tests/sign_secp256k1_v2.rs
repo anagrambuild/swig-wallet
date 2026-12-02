@@ -15,7 +15,6 @@ use solana_sdk::{
     pubkey::Pubkey,
     signature::Keypair,
     signer::Signer,
-    system_instruction,
     transaction::{TransactionError, VersionedTransaction},
 };
 use swig_interface::{AuthorityConfig, ClientAction, CreateSessionInstruction};
@@ -106,11 +105,14 @@ fn test_secp256k1_basic_signing_v2() {
     let recipient = Keypair::new();
     context.svm.airdrop(&recipient.pubkey(), 1_000_000).unwrap();
     let transfer_amount = 5_000_000;
-    let transfer_ix =
-        system_instruction::transfer(&swig_wallet_address, &recipient.pubkey(), transfer_amount);
+    let transfer_ix = solana_system_interface::instruction::transfer(
+        &swig_wallet_address,
+        &recipient.pubkey(),
+        transfer_amount,
+    );
 
     // Sign the transaction
-    let current_slot = 0; // Using 0 since LiteSVM doesn't expose get_slot
+    let current_slot = context.svm.get_sysvar::<Clock>().slot;
     let signing_fn = |payload: &[u8]| -> [u8; 65] {
         let mut hash = [0u8; 32];
         hash.copy_from_slice(&payload[..32]);
@@ -162,6 +164,169 @@ fn test_secp256k1_basic_signing_v2() {
 }
 
 #[test_log::test]
+fn test_secp256k1_duplicate_role_signature_reuse_v2() {
+    let mut context = setup_test_context().unwrap();
+    let root = Keypair::new();
+    let (swig_key, _) = create_swig_ed25519(&mut context, &root, rand::random()).unwrap();
+    let wallet = LocalSigner::random();
+    let public_key = wallet.credential().verifying_key().to_encoded_point(false);
+    for _ in 0..2 {
+        add_authority_with_ed25519_root(
+            &mut context,
+            &swig_key,
+            &root,
+            AuthorityConfig {
+                authority_type: AuthorityType::Secp256k1,
+                authority: &public_key.as_bytes()[1..],
+            },
+            vec![ClientAction::All(All {})],
+        )
+        .unwrap();
+    }
+
+    let swig_wallet_address =
+        Pubkey::find_program_address(&swig_wallet_address_seeds(swig_key.as_ref()), &program_id())
+            .0;
+    let recipient = Pubkey::new_unique();
+    context
+        .svm
+        .airdrop(&swig_wallet_address, 10_000_000)
+        .unwrap();
+    context.svm.airdrop(&recipient, 1_000_000).unwrap();
+    let wallet_balance_before = context
+        .svm
+        .get_account(&swig_wallet_address)
+        .unwrap()
+        .lamports;
+    let transfer =
+        solana_system_interface::instruction::transfer(&swig_wallet_address, &recipient, 1_000_000);
+    let slot = context.svm.get_sysvar::<Clock>().slot;
+    let sign = |payload: &[u8]| {
+        wallet
+            .sign_hash_sync(&B256::from_slice(payload))
+            .unwrap()
+            .as_bytes()
+    };
+    let signed_instruction = swig_interface::SignV2Instruction::new_secp256k1_with_signers(
+        swig_key,
+        swig_wallet_address,
+        sign,
+        slot,
+        1,
+        transfer.clone(),
+        1,
+        &[],
+    )
+    .unwrap();
+    let message = v0::Message::try_compile(
+        &context.default_payer.pubkey(),
+        std::slice::from_ref(&signed_instruction),
+        &[],
+        context.svm.latest_blockhash(),
+    )
+    .unwrap();
+    let tx =
+        VersionedTransaction::try_new(VersionedMessage::V0(message), &[&context.default_payer])
+            .unwrap();
+    context.svm.send_transaction(tx).unwrap();
+    assert_eq!(
+        context.svm.get_account(&recipient).unwrap().lamports,
+        2_000_000
+    );
+    assert_eq!(
+        context
+            .svm
+            .get_account(&swig_wallet_address)
+            .unwrap()
+            .lamports,
+        wallet_balance_before - 1_000_000
+    );
+    let accounts_after_transfer = [swig_key, swig_wallet_address, recipient]
+        .map(|key| (key, context.svm.get_account(&key).unwrap()));
+
+    // Replay the captured signature and payload, changing only the unsigned role ID.
+    let mut replay = signed_instruction;
+    let role_id_offset = std::mem::offset_of!(swig::actions::sign_v2::SignV2Args, role_id);
+    replay.data[role_id_offset..role_id_offset + 4].copy_from_slice(&2u32.to_le_bytes());
+    context.svm.expire_blockhash();
+    let message = v0::Message::try_compile(
+        &context.default_payer.pubkey(),
+        &[replay],
+        &[],
+        context.svm.latest_blockhash(),
+    )
+    .unwrap();
+    let tx =
+        VersionedTransaction::try_new(VersionedMessage::V0(message), &[&context.default_payer])
+            .unwrap();
+    let error = context.svm.send_transaction(tx).unwrap_err();
+    assert_eq!(
+        error.err,
+        TransactionError::InstructionError(
+            0,
+            InstructionError::Custom(
+                swig_state::SwigAuthenticateError::PermissionDeniedSecp256k1SignatureReused as u32,
+            ),
+        ),
+    );
+    for (key, account) in &accounts_after_transfer {
+        assert_eq!(context.svm.get_account(key).unwrap(), *account);
+    }
+    let swig_account = context.svm.get_account(&swig_key).unwrap();
+    let swig = SwigWithRoles::from_bytes(&swig_account.data).unwrap();
+    for role_id in [1, 2] {
+        assert_eq!(
+            swig.get_role(role_id)
+                .unwrap()
+                .unwrap()
+                .authority
+                .signature_odometer(),
+            Some(1)
+        );
+    }
+
+    // The duplicate role remains usable with a fresh signature and the shared next counter.
+    let fresh = swig_interface::SignV2Instruction::new_secp256k1_with_signers(
+        swig_key,
+        swig_wallet_address,
+        sign,
+        slot,
+        2,
+        transfer,
+        2,
+        &[],
+    )
+    .unwrap();
+    let message = v0::Message::try_compile(
+        &context.default_payer.pubkey(),
+        &[fresh],
+        &[],
+        context.svm.latest_blockhash(),
+    )
+    .unwrap();
+    let tx =
+        VersionedTransaction::try_new(VersionedMessage::V0(message), &[&context.default_payer])
+            .unwrap();
+    context.svm.send_transaction(tx).unwrap();
+    assert_eq!(
+        context.svm.get_account(&recipient).unwrap().lamports,
+        3_000_000
+    );
+    let swig_account = context.svm.get_account(&swig_key).unwrap();
+    let swig = SwigWithRoles::from_bytes(&swig_account.data).unwrap();
+    for role_id in [1, 2] {
+        assert_eq!(
+            swig.get_role(role_id)
+                .unwrap()
+                .unwrap()
+                .authority
+                .signature_odometer(),
+            Some(2)
+        );
+    }
+}
+
+#[test_log::test]
 fn test_secp256k1_direct_signature_reuse_v2() {
     let mut context = setup_test_context().unwrap();
 
@@ -186,8 +351,11 @@ fn test_secp256k1_direct_signature_reuse_v2() {
     let recipient = Keypair::new();
     context.svm.airdrop(&recipient.pubkey(), 1_000_000).unwrap();
     let transfer_amount = 5_000_000;
-    let transfer_ix =
-        system_instruction::transfer(&swig_wallet_address, &recipient.pubkey(), transfer_amount);
+    let transfer_ix = solana_system_interface::instruction::transfer(
+        &swig_wallet_address,
+        &recipient.pubkey(),
+        transfer_amount,
+    );
     let mut sig = [0u8; 65];
 
     // For first transaction, we'll use a standard signing function
@@ -244,8 +412,11 @@ fn test_secp256k1_direct_signature_reuse_v2() {
     let recipient_account = context.svm.get_account(&recipient.pubkey()).unwrap();
     assert_eq!(recipient_account.lamports, 1_000_000 + transfer_amount);
 
-    let transfer_ix2 =
-        system_instruction::transfer(&swig_wallet_address, &recipient.pubkey(), transfer_amount);
+    let transfer_ix2 = solana_system_interface::instruction::transfer(
+        &swig_wallet_address,
+        &recipient.pubkey(),
+        transfer_amount,
+    );
 
     let reuse_signature_fn = move |_: &[u8]| -> [u8; 65] { sig };
 
@@ -294,8 +465,11 @@ fn test_secp256k1_direct_signature_reuse_v2() {
     // Use current slot value (slot 2 after warping)
     let current_slot_value = 2;
 
-    let transfer_ix3 =
-        system_instruction::transfer(&swig_wallet_address, &recipient.pubkey(), transfer_amount);
+    let transfer_ix3 = solana_system_interface::instruction::transfer(
+        &swig_wallet_address,
+        &recipient.pubkey(),
+        transfer_amount,
+    );
 
     // Get current counter after the failed transaction and calculate next
     let updated_counter = get_secp256k1_counter(&context, &swig_key, &wallet).unwrap();
@@ -342,90 +516,114 @@ fn test_secp256k1_direct_signature_reuse_v2() {
 }
 
 #[test_log::test]
-fn test_secp256k1_old_signature_v2() {
-    let mut context = setup_test_context().unwrap();
-
-    // Generate a random Ethereum wallet
-    let wallet = LocalSigner::random();
-
-    // Create a new swig with the secp256k1 authority
-    let id = rand::random::<[u8; 32]>();
-    let (swig_key, _) = create_swig_secp256k1(&mut context, &wallet, id).unwrap();
-    let (swig_wallet_address, _) =
-        Pubkey::find_program_address(&swig_wallet_address_seeds(swig_key.as_ref()), &program_id());
-
-    // For SignV2, fund the swig_wallet_address instead of swig
-    context
-        .svm
-        .airdrop(&swig_wallet_address, 10_000_000_000)
-        .unwrap();
-
-    // Set up a recipient and transaction
-    let recipient = Keypair::new();
-    context.svm.airdrop(&recipient.pubkey(), 1_000_000).unwrap();
-    let transfer_amount = 1_000_000;
-    let transfer_ix =
-        system_instruction::transfer(&swig_wallet_address, &recipient.pubkey(), transfer_amount);
-
-    // Create a signature for a very old slot
-    let old_slot = 0;
-
-    // Create a signing function that uses the old slot
-    let signing_fn = |payload: &[u8]| -> [u8; 65] {
-        let mut hash = [0u8; 32];
-        hash.copy_from_slice(&payload[..32]);
-        let hash = B256::from(hash);
-        wallet.sign_hash_sync(&hash).unwrap().as_bytes()
-    };
-
-    // Advance the slot by more than MAX_SIGNATURE_AGE_IN_SLOTS (60)
-    context.svm.warp_to_slot(100);
-
-    // Get current counter and calculate next
-    let current_counter = get_secp256k1_counter(&context, &swig_key, &wallet).unwrap();
-    let next_counter = current_counter + 1;
-
-    // Create and submit the transaction with the old signature using SignV2
-    let sign_ix = swig_interface::SignV2Instruction::new_secp256k1_with_signers(
-        swig_key,
-        swig_wallet_address,
-        signing_fn,
-        old_slot,     // Using old slot
-        next_counter, // Use dynamic counter value
-        transfer_ix,
-        0,
-        &[context.default_payer.pubkey()],
-    )
-    .unwrap();
-
-    let message = v0::Message::try_compile(
-        &context.default_payer.pubkey(),
-        &[sign_ix],
-        &[],
-        context.svm.latest_blockhash(),
-    )
-    .unwrap();
-
-    let tx =
-        VersionedTransaction::try_new(VersionedMessage::V0(message), &[&context.default_payer])
+fn test_secp256k1_signature_age_boundaries_v2() {
+    for (signature_slot, current_slot, accepted) in [
+        (100, 160, true),
+        (100, 161, true),
+        (100, 2_100, true),
+        (100, 2_101, false),
+        (2_101, 2_100, false),
+    ] {
+        let mut context = setup_test_context().unwrap();
+        let wallet = LocalSigner::random();
+        let (swig_key, _) = create_swig_secp256k1(&mut context, &wallet, rand::random()).unwrap();
+        let (swig_wallet_address, _) = Pubkey::find_program_address(
+            &swig_wallet_address_seeds(swig_key.as_ref()),
+            &program_id(),
+        );
+        context
+            .svm
+            .airdrop(&swig_wallet_address, 10_000_000_000)
             .unwrap();
+        let recipient = Keypair::new();
+        context.svm.airdrop(&recipient.pubkey(), 1_000_000).unwrap();
+        let transfer_amount = 1_000_000;
+        let transfer_ix = solana_system_interface::instruction::transfer(
+            &swig_wallet_address,
+            &recipient.pubkey(),
+            transfer_amount,
+        );
+        let signing_fn = |payload: &[u8]| -> [u8; 65] {
+            let hash = B256::from_slice(&payload[..32]);
+            wallet.sign_hash_sync(&hash).unwrap().as_bytes()
+        };
+        let instructions = vec![
+            swig_interface::SignV2Instruction::new_secp256k1_with_signers(
+                swig_key,
+                swig_wallet_address,
+                signing_fn,
+                signature_slot,
+                1,
+                transfer_ix,
+                0,
+                &[context.default_payer.pubkey()],
+            )
+            .unwrap(),
+        ];
 
-    // Transaction should fail due to old signature
-    let result = context.svm.send_transaction(tx);
-    assert!(
-        result.is_err(),
-        "Expected transaction to fail due to old signature"
-    );
+        context.svm.warp_to_slot(current_slot);
+        let swig_before = context.svm.get_account(&swig_key).unwrap();
+        let wallet_before = context.svm.get_account(&swig_wallet_address).unwrap();
+        let recipient_before = context.svm.get_account(&recipient.pubkey()).unwrap();
+        let message = v0::Message::try_compile(
+            &context.default_payer.pubkey(),
+            &instructions,
+            &[],
+            context.svm.latest_blockhash(),
+        )
+        .unwrap();
+        let tx =
+            VersionedTransaction::try_new(VersionedMessage::V0(message), &[&context.default_payer])
+                .unwrap();
+        let result = context.svm.send_transaction(tx);
 
-    // Verify the specific error
-    match result.unwrap_err().err {
-        TransactionError::InstructionError(_, InstructionError::Custom(code)) => {
-            // This should match the error code for
-            // PermissionDeniedSecp256k1InvalidSignatureAge Note: You may need
-            // to adjust this assertion based on your actual error code
-            assert!(code > 0, "Expected a custom error code for old signature");
-        },
-        err => panic!("Expected InstructionError::Custom, got {:?}", err),
+        if accepted {
+            assert!(
+                result.is_ok(),
+                "signature slot {signature_slot}, current slot {current_slot}: {result:?}"
+            );
+            assert_eq!(
+                get_secp256k1_counter(&context, &swig_key, &wallet).unwrap(),
+                1
+            );
+            assert_eq!(
+                context
+                    .svm
+                    .get_account(&recipient.pubkey())
+                    .unwrap()
+                    .lamports,
+                recipient_before.lamports + transfer_amount
+            );
+            assert_eq!(
+                context
+                    .svm
+                    .get_account(&swig_wallet_address)
+                    .unwrap()
+                    .lamports,
+                wallet_before.lamports - transfer_amount
+            );
+        } else {
+            assert_eq!(
+                result.map_err(|error| error.err),
+                Err(TransactionError::InstructionError(
+                    0,
+                    InstructionError::Custom(
+                        swig_state::SwigAuthenticateError::PermissionDeniedSecp256k1InvalidSignature
+                            as u32
+                    ),
+                )),
+                "signature slot {signature_slot}, current slot {current_slot}",
+            );
+            assert_eq!(context.svm.get_account(&swig_key).unwrap(), swig_before);
+            assert_eq!(
+                context.svm.get_account(&swig_wallet_address).unwrap(),
+                wallet_before
+            );
+            assert_eq!(
+                context.svm.get_account(&recipient.pubkey()).unwrap(),
+                recipient_before
+            );
+        }
     }
 }
 
@@ -455,7 +653,7 @@ fn test_secp256k1_add_authority_v2() {
     assert_eq!(roles_before, 1);
 
     // Test initial Ed25519 signing using SignV2
-    let transfer_ix = system_instruction::transfer(
+    let transfer_ix = solana_system_interface::instruction::transfer(
         &swig_wallet_address,
         &context.default_payer.pubkey(),
         1_000_000,
@@ -539,7 +737,7 @@ fn test_secp256k1_add_authority_v2() {
     assert_eq!(swig_state.state.roles, 2);
 
     // Test signing with the new Secp256k1 authority using SignV2
-    let transfer_ix = system_instruction::transfer(
+    let transfer_ix = solana_system_interface::instruction::transfer(
         &swig_wallet_address,
         &context.default_payer.pubkey(),
         500_000,
@@ -626,7 +824,7 @@ fn test_secp256k1_add_ed25519_authority_v2() {
         swig_key,
         context.default_payer.pubkey(),
         signing_fn,
-        0, // current slot
+        context.svm.get_sysvar::<Clock>().slot,
         1, // counter = 1 (first transaction)
         0, // role_id of the primary wallet
         AuthorityConfig {
@@ -663,7 +861,7 @@ fn test_secp256k1_add_ed25519_authority_v2() {
     assert_eq!(swig_state.state.roles, 2);
 
     // Test signing with the new ed25519 authority using SignV2
-    let transfer_ix = system_instruction::transfer(
+    let transfer_ix = solana_system_interface::instruction::transfer(
         &swig_wallet_address,
         &context.default_payer.pubkey(),
         500_000,
@@ -730,8 +928,11 @@ fn test_secp256k1_replay_scenario_1_v2() {
     let recipient = Keypair::new();
     context.svm.airdrop(&recipient.pubkey(), 1_000_000).unwrap();
     let transfer_amount = 5_000_000;
-    let transfer_ix =
-        system_instruction::transfer(&swig_wallet_address, &recipient.pubkey(), transfer_amount);
+    let transfer_ix = solana_system_interface::instruction::transfer(
+        &swig_wallet_address,
+        &recipient.pubkey(),
+        transfer_amount,
+    );
 
     let signing_fn = |payload: &[u8]| -> [u8; 65] {
         let mut hash = [0u8; 32];
@@ -802,7 +1003,7 @@ fn test_secp256k1_replay_scenario_1_v2() {
         &[
             sign_ix, // Reusing the same instruction with the old counter value (should fail)
             solana_sdk::instruction::Instruction {
-                program_id: spl_memo::ID,
+                program_id: solana_sdk::pubkey::Pubkey::new_from_array(spl_memo::id().to_bytes()),
                 accounts: vec![solana_sdk::instruction::AccountMeta::new(
                     context.default_payer.pubkey(),
                     true,
@@ -838,8 +1039,11 @@ fn test_secp256k1_replay_scenario_1_v2() {
 
     // TRANSACTION 3: Fresh transaction with correct counter (should succeed) using
     // SignV2
-    let transfer_ix3 =
-        system_instruction::transfer(&swig_wallet_address, &recipient.pubkey(), transfer_amount);
+    let transfer_ix3 = solana_system_interface::instruction::transfer(
+        &swig_wallet_address,
+        &recipient.pubkey(),
+        transfer_amount,
+    );
 
     let fresh_signing_fn = |payload: &[u8]| -> [u8; 65] {
         let mut hash = [0u8; 32];
@@ -934,8 +1138,11 @@ fn test_secp256k1_replay_scenario_2_v2() {
     let recipient = Keypair::new();
     context.svm.airdrop(&recipient.pubkey(), 1_000_000).unwrap();
     let transfer_amount = 5_000_000;
-    let transfer_ix =
-        system_instruction::transfer(&swig_wallet_address, &recipient.pubkey(), transfer_amount);
+    let transfer_ix = solana_system_interface::instruction::transfer(
+        &swig_wallet_address,
+        &recipient.pubkey(),
+        transfer_amount,
+    );
 
     let signing_fn = |payload: &[u8]| -> [u8; 65] {
         let mut hash = [0u8; 32];
@@ -994,7 +1201,7 @@ fn test_secp256k1_replay_scenario_2_v2() {
         &[
             sign_ix, // sending the same instruction again
             solana_sdk::instruction::Instruction {
-                program_id: spl_memo::ID,
+                program_id: solana_sdk::pubkey::Pubkey::new_from_array(spl_memo::id().to_bytes()),
                 accounts: vec![solana_sdk::instruction::AccountMeta::new(
                     context.default_payer.pubkey(),
                     true,
@@ -1129,7 +1336,8 @@ fn test_secp256k1_compressed_key_full_signing_flow_v2() {
     // Generate a random Ethereum wallet
     let wallet = LocalSigner::random();
 
-    // Create a new swig with a compressed secp256k1 authority (use_compressed = true)
+    // Create a new swig with a compressed secp256k1 authority (use_compressed =
+    // true)
     let id = rand::random::<[u8; 32]>();
     let (swig_key, _) =
         create_swig_secp256k1_with_key_type(&mut context, &wallet, id, true).unwrap();
@@ -1146,8 +1354,11 @@ fn test_secp256k1_compressed_key_full_signing_flow_v2() {
     let recipient = Keypair::new();
     context.svm.airdrop(&recipient.pubkey(), 1_000_000).unwrap();
     let transfer_amount = 5_000_000;
-    let transfer_ix =
-        system_instruction::transfer(&swig_wallet_address, &recipient.pubkey(), transfer_amount);
+    let transfer_ix = solana_system_interface::instruction::transfer(
+        &swig_wallet_address,
+        &recipient.pubkey(),
+        transfer_amount,
+    );
 
     // Create signing function for compressed key
     let signing_fn = |payload: &[u8]| -> [u8; 65] {

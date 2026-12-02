@@ -2,8 +2,8 @@ use alloy_signer_local::{LocalSigner, PrivateKeySigner};
 use anyhow::Result;
 use litesvm::{types::TransactionMetadata, LiteSVM};
 use litesvm_token::{spl_token, CreateAssociatedTokenAccount, CreateMint, MintTo};
+use solana_compute_budget_interface::ComputeBudgetInstruction;
 use solana_sdk::{
-    compute_budget::ComputeBudgetInstruction,
     instruction::Instruction,
     message::{v0, VersionedMessage},
     pubkey::Pubkey,
@@ -13,26 +13,33 @@ use solana_sdk::{
 };
 use swig_interface::{
     swig, AddAuthorityInstruction, AuthorityConfig, ClientAction, CreateInstruction,
-    CreateSubAccountInstruction, SubAccountSignInstruction, ToggleSubAccountInstruction,
-    WithdrawFromSubAccountInstruction,
+    CreateSubAccountInstruction, RemoveAuthorityInstruction, SetRentClaimerV1Instruction,
+    SubAccountSignInstruction, ToggleSubAccountInstruction, UpdateAuthorityData,
+    UpdateAuthorityInstruction, WithdrawFromSubAccountInstruction,
 };
 use swig_state::{
-    action::{all::All, manage_authority::ManageAuthority, sub_account::SubAccount},
+    action::{
+        all::All, manage_authority::ManageAuthority, sub_account::SubAccount, Action, Permission,
+    },
     authority::{
         ed25519::CreateEd25519SessionAuthority, secp256k1::CreateSecp256k1SessionAuthority,
         secp256r1::CreateSecp256r1SessionAuthority, AuthorityType,
     },
-    swig::{sub_account_seeds, swig_account_seeds, swig_wallet_address_seeds, SwigWithRoles},
+    role::Position,
+    swig::{sub_account_seeds, swig_account_seeds, swig_wallet_address_seeds, Swig, SwigWithRoles},
     IntoBytes, Transmutable,
 };
 pub type Context = SwigTestContext;
+
+/// Reusable realloc-stability harness (snapshot the swig, run a size-modifying
+/// op, assert unrelated roles + rent claimer survive). See [`stability`].
+pub mod stability;
+
 pub fn program_id() -> Pubkey {
     swig::ID.into()
 }
 
 pub fn convert_swig_to_v1(context: &mut SwigTestContext, swig_pubkey: &Pubkey) {
-    use swig_state::swig::Swig;
-
     let mut account = context
         .svm
         .get_account(swig_pubkey)
@@ -48,6 +55,92 @@ pub fn convert_swig_to_v1(context: &mut SwigTestContext, swig_pubkey: &Pubkey) {
         .svm
         .set_account(swig_pubkey.clone(), account)
         .expect("Failed to update account");
+}
+
+pub fn duplicate_last_role_action(
+    context: &mut SwigTestContext,
+    swig_pubkey: &Pubkey,
+    role_id: u32,
+    permission: Permission,
+) -> anyhow::Result<()> {
+    let mut account = context
+        .svm
+        .get_account(swig_pubkey)
+        .ok_or(anyhow::anyhow!("Swig account not found"))?;
+    let roles_start = Swig::LEN;
+    let roles_end = Swig::roles_end_offset(&account.data)
+        .map_err(|error| anyhow::anyhow!("Failed to read role boundary: {:?}", error))?;
+    let roles_len = roles_end - roles_start;
+    let mut cursor = 0usize;
+
+    while cursor + Position::LEN <= roles_len {
+        let position = unsafe {
+            Position::load_unchecked(
+                &account.data[roles_start + cursor..roles_start + cursor + Position::LEN],
+            )
+            .map_err(|error| anyhow::anyhow!("Failed to load role: {:?}", error))?
+        };
+        let boundary = position.boundary() as usize;
+        if position.id() != role_id {
+            cursor = boundary;
+            continue;
+        }
+        if boundary != roles_len {
+            return Err(anyhow::anyhow!("role must be the last stored role"));
+        }
+
+        let authority_length = position.authority_length() as usize;
+        let actions_start = cursor + Position::LEN + authority_length;
+        let mut action_cursor = actions_start;
+        while action_cursor + Action::LEN <= boundary {
+            let action = unsafe {
+                Action::load_unchecked(
+                    &account.data
+                        [roles_start + action_cursor..roles_start + action_cursor + Action::LEN],
+                )
+                .map_err(|error| anyhow::anyhow!("Failed to load action: {:?}", error))?
+            };
+            let action_end = action_cursor + Action::LEN + action.length() as usize;
+            if action_end > boundary {
+                return Err(anyhow::anyhow!("invalid stored action"));
+            }
+            if action
+                .permission()
+                .map_err(|error| anyhow::anyhow!("Failed to load permission: {:?}", error))?
+                == permission
+            {
+                let duplicate_len = action_end - action_cursor;
+                let mut duplicate =
+                    account.data[roles_start + action_cursor..roles_start + action_end].to_vec();
+                let action_boundary = boundary - actions_start + duplicate_len;
+                duplicate[4..8].copy_from_slice(&(action_boundary as u32).to_le_bytes());
+
+                let new_position = Position::new(
+                    position.authority_type().map_err(|error| {
+                        anyhow::anyhow!("Failed to load authority type: {:?}", error)
+                    })?,
+                    position.id(),
+                    position.authority_length(),
+                    position.num_actions() + 1,
+                    (boundary + duplicate_len) as u32,
+                );
+                account.data[roles_start + cursor..roles_start + cursor + Position::LEN]
+                    .copy_from_slice(new_position.into_bytes().map_err(|error| {
+                        anyhow::anyhow!("Failed to serialize role: {:?}", error)
+                    })?);
+                account
+                    .data
+                    .splice(roles_start + boundary..roles_start + boundary, duplicate);
+                context.svm.set_account(*swig_pubkey, account)?;
+                return Ok(());
+            }
+            action_cursor = action_end;
+        }
+
+        return Err(anyhow::anyhow!("action not found"));
+    }
+
+    Err(anyhow::anyhow!("role not found"))
 }
 
 pub fn add_authority_with_ed25519_root<'a>(
@@ -100,6 +193,169 @@ pub fn add_authority_with_ed25519_root<'a>(
         .svm
         .send_transaction(tx)
         .map_err(|e| anyhow::anyhow!("Failed to send transaction {:?}", e))?;
+    Ok(bench)
+}
+
+pub fn set_rent_claimer_with_ed25519(
+    context: &mut SwigTestContext,
+    swig_pubkey: &Pubkey,
+    authority: &Keypair,
+    role_id: u32,
+    rent_claimer: Pubkey,
+) -> anyhow::Result<TransactionMetadata> {
+    context.svm.expire_blockhash();
+    let set_ix = SetRentClaimerV1Instruction::new_with_ed25519_authority(
+        *swig_pubkey,
+        context.default_payer.pubkey(),
+        authority.pubkey(),
+        role_id,
+        rent_claimer.to_bytes(),
+    )?;
+    let msg = v0::Message::try_compile(
+        &context.default_payer.pubkey(),
+        &[
+            ComputeBudgetInstruction::set_compute_unit_limit(400_000),
+            set_ix,
+        ],
+        &[],
+        context.svm.latest_blockhash(),
+    )?;
+    let tx = VersionedTransaction::try_new(
+        VersionedMessage::V0(msg),
+        &[
+            context.default_payer.insecure_clone(),
+            authority.insecure_clone(),
+        ],
+    )?;
+    let bench = context
+        .svm
+        .send_transaction(tx)
+        .map_err(|e| anyhow::anyhow!("Failed to set rent claimer {:?}", e))?;
+    Ok(bench)
+}
+
+fn funded_rent_refund_accounts(
+    context: &mut SwigTestContext,
+    swig_data: &[u8],
+) -> anyhow::Result<swig_interface::AuthorityRentAccounts> {
+    let parts = Swig::split_parts(swig_data)
+        .map_err(|error| anyhow::anyhow!("Invalid Swig data: {error:?}"))?;
+    let rent_claimer = swig_state::tail::rent_claimer::read_strict(parts.tail)
+        .map_err(|error| anyhow::anyhow!("Invalid rent claimer: {error:?}"))?
+        .map(|key| Pubkey::new_from_array(*key));
+    if let Some(claimer) = rent_claimer {
+        if context.svm.get_account(&claimer).is_none() {
+            context.svm.airdrop(&claimer, 1_000_000).unwrap();
+        }
+    }
+    Ok(swig_interface::AuthorityRentAccounts {
+        payer: context.default_payer.pubkey(),
+        rent_claimer,
+    })
+}
+
+/// Removes an authority using the Ed25519 root authority (role 0) as the acting
+/// authority. Drives the `remove_authority_v1` realloc (shrink) path.
+pub fn remove_authority_with_ed25519_root(
+    context: &mut SwigTestContext,
+    swig_pubkey: &Pubkey,
+    acting_authority: &Keypair,
+    authority_to_remove_id: u32,
+) -> anyhow::Result<TransactionMetadata> {
+    context.svm.expire_blockhash();
+    let payer_pubkey = context.default_payer.pubkey();
+    let swig_account = context
+        .svm
+        .get_account(swig_pubkey)
+        .ok_or(anyhow::anyhow!("Swig account not found"))?;
+    let swig = SwigWithRoles::from_bytes(&swig_account.data)
+        .map_err(|e| anyhow::anyhow!("Failed to deserialize swig {:?}", e))?;
+    let acting_role_id = swig
+        .lookup_role_id(acting_authority.pubkey().as_ref())
+        .map_err(|e| anyhow::anyhow!("Failed to lookup role id {:?}", e))?
+        .unwrap();
+
+    let remove_ix = RemoveAuthorityInstruction::new_with_ed25519_authority(
+        *swig_pubkey,
+        funded_rent_refund_accounts(context, &swig_account.data)?,
+        acting_authority.pubkey(),
+        acting_role_id,
+        authority_to_remove_id,
+    )?;
+    let msg = v0::Message::try_compile(
+        &payer_pubkey,
+        &[
+            ComputeBudgetInstruction::set_compute_unit_limit(10_000_000),
+            remove_ix,
+        ],
+        &[],
+        context.svm.latest_blockhash(),
+    )?;
+    let tx = VersionedTransaction::try_new(
+        VersionedMessage::V0(msg),
+        &[
+            context.default_payer.insecure_clone(),
+            acting_authority.insecure_clone(),
+        ],
+    )?;
+    let bench = context
+        .svm
+        .send_transaction(tx)
+        .map_err(|e| anyhow::anyhow!("Failed to remove authority {:?}", e))?;
+    Ok(bench)
+}
+
+/// Replaces an authority's actions using the Ed25519 root authority (role 0) as
+/// the acting authority. Drives the `update_authority_v1` realloc (grow/shrink)
+/// path depending on the relative action sizes.
+pub fn update_authority_replace_with_ed25519_root(
+    context: &mut SwigTestContext,
+    swig_pubkey: &Pubkey,
+    acting_authority: &Keypair,
+    authority_to_update_id: u32,
+    new_actions: Vec<ClientAction>,
+) -> anyhow::Result<TransactionMetadata> {
+    context.svm.expire_blockhash();
+    let payer_pubkey = context.default_payer.pubkey();
+    let swig_account = context
+        .svm
+        .get_account(swig_pubkey)
+        .ok_or(anyhow::anyhow!("Swig account not found"))?;
+    let swig = SwigWithRoles::from_bytes(&swig_account.data)
+        .map_err(|e| anyhow::anyhow!("Failed to deserialize swig {:?}", e))?;
+    let acting_role_id = swig
+        .lookup_role_id(acting_authority.pubkey().as_ref())
+        .map_err(|e| anyhow::anyhow!("Failed to lookup role id {:?}", e))?
+        .unwrap();
+
+    let update_ix = UpdateAuthorityInstruction::new_with_ed25519_authority(
+        *swig_pubkey,
+        funded_rent_refund_accounts(context, &swig_account.data)?,
+        acting_authority.pubkey(),
+        acting_role_id,
+        authority_to_update_id,
+        UpdateAuthorityData::ReplaceAll(new_actions),
+    )?;
+    let msg = v0::Message::try_compile(
+        &payer_pubkey,
+        &[
+            ComputeBudgetInstruction::set_compute_unit_limit(10_000_000),
+            update_ix,
+        ],
+        &[],
+        context.svm.latest_blockhash(),
+    )?;
+    let tx = VersionedTransaction::try_new(
+        VersionedMessage::V0(msg),
+        &[
+            context.default_payer.insecure_clone(),
+            acting_authority.insecure_clone(),
+        ],
+    )?;
+    let bench = context
+        .svm
+        .send_transaction(tx)
+        .map_err(|e| anyhow::anyhow!("Failed to update authority {:?}", e))?;
     Ok(bench)
 }
 

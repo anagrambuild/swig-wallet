@@ -8,25 +8,36 @@ use pinocchio::program_error::ProgramError;
 pub mod action;
 pub mod authority;
 pub mod constants;
+pub mod reservation;
 pub mod role;
+pub mod sub_account_v2;
 pub mod swig;
+pub mod tail;
 pub mod transmute;
 pub mod util;
 pub use transmute::{IntoBytes, Transmutable, TransmutableMut};
 
 /// Represents the type discriminator for different account types in the system.
 #[repr(u8)]
+#[derive(PartialEq, Debug, Copy, Clone)]
 pub enum Discriminator {
     SwigConfigAccount = 1,
+    SwigSubAccountV2 = 2,
+    /// V2 state whose parent is a Swig config address, rather than a wallet ID.
+    SwigSubAccountV2Address = 3,
     ClosedSwigAccount = 255,
 }
 
-impl From<u8> for Discriminator {
-    fn from(discriminator: u8) -> Self {
+impl TryFrom<u8> for Discriminator {
+    type Error = ProgramError;
+
+    fn try_from(discriminator: u8) -> Result<Self, Self::Error> {
         match discriminator {
-            1 => Discriminator::SwigConfigAccount,
-            255 => Discriminator::ClosedSwigAccount,
-            _ => panic!("Invalid discriminator"),
+            1 => Ok(Discriminator::SwigConfigAccount),
+            2 => Ok(Discriminator::SwigSubAccountV2),
+            3 => Ok(Discriminator::SwigSubAccountV2Address),
+            255 => Ok(Discriminator::ClosedSwigAccount),
+            _ => Err(ProgramError::InvalidAccountData),
         }
     }
 }
@@ -59,8 +70,13 @@ pub enum AccountClassification {
     SwigWalletAddress,
     /// A Swig token account with its token balance
     SwigTokenAccount {
-        /// The token balance in the account
+        /// Pre-CPI mint identity, retained when a token account is closed.
+        mint: [u8; 32],
+        /// Token amount, or actual lamports (including rent) for WSOL.
         balance: u64,
+        /// Runtime-only reserve validated by SignV2 before its first CPI.
+        /// Other token accounts retain the amount-only integrity policy.
+        native_reserve: Option<u64>,
         /// Amount spent from this account during this transaction
         spent: u64,
     },
@@ -70,13 +86,15 @@ pub enum AccountClassification {
         state: StakeAccountState,
         /// The staked balance
         balance: u64,
+        /// The account's lamport balance. Tracked separately from `balance`
+        /// because an undelegated stake account can be drained by a withdrawal
+        /// without its delegated stake amount ever changing.
+        lamports: u64,
         /// Amount staked/unstaked during this transaction
         spent: u64,
     },
-    /// A program scope account with role information
+    /// A program scope account classified from the authenticated role
     ProgramScope {
-        /// Index of the role associated with this scope
-        role_index: u8,
         /// Balance in the program scope
         balance: u128,
         /// Amount spent from this program scope during this transaction
@@ -107,6 +125,31 @@ pub enum SwigStateError {
     PermissionLoadError,
     /// Adding an authority requires at least one action
     InvalidAuthorityMustHaveAtLeastOneAction,
+    /// Trailing region after the roles is neither empty nor a well-formed
+    /// rent-claimer tail entry.
+    InvalidRentClaimerLayout,
+    /// A role may not hold two scoped V2 sub-account actions for the same
+    /// `(permission type, subacc_id)`, nor two create markers.
+    DuplicateV2SubAccountAction,
+    /// A scoped V2 sub-account action must target an id below the wallet's
+    /// current monotonic sub-account counter.
+    SubAccountV2PermissionTargetDoesNotExist,
+    /// A role may not hold the same non-repeatable permission type more than
+    /// once.
+    DuplicateNonRepeatableAction,
+    /// Config seed prefix tail entry is malformed, duplicated, or unsupported.
+    InvalidSeedPrefix,
+    /// The authorization-lock tail entry is malformed.
+    InvalidAuthorizationLockLayout,
+    /// The wallet already stores the maximum number of authorization locks.
+    AuthorizationLockLimitReached,
+    /// A role may hold at most one destination-limit action of each type for
+    /// the same `(destination, mint)` key. SignV2 charges a debit against
+    /// exactly one matching limit, so a same-type duplicate is inert and only
+    /// inflates the lock-reservation capacity.
+    DuplicateDestinationLimit,
+    /// A role may hold at most one general token limit of each type per mint.
+    DuplicateTokenLimit,
 }
 
 /// Error types related to authentication operations.

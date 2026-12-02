@@ -1,5 +1,7 @@
 # Instruction Builder Documentation
 
+The Rust SDK is maintained in [swig-protocol-sdk](https://github.com/anagrambuild/swig-protocol-sdk/tree/main/solana/rust/sdk). Use the [current Solana SDK guide](https://github.com/anagrambuild/swig-protocol-sdk/blob/main/solana/README.md) for setup and supported APIs. This page is a historical reference; make SDK implementation, tests, and documentation changes in the protocol SDK repository.
+
 The `SwigInstructionBuilder` is a fundamental component of the Swig SDK that handles the creation and management of Solana instructions for the Swig protocol.
 
 ## Overview

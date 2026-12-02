@@ -6,19 +6,17 @@ use core::mem::MaybeUninit;
 
 use no_padding::NoPadding;
 use pinocchio::{
-    account_info::AccountInfo,
-    program_error::ProgramError,
-    pubkey::Pubkey,
-    sysvars::{clock::Clock, Sysvar},
+    account_info::AccountInfo, program_error::ProgramError, pubkey::Pubkey, sysvars::Sysvar,
     ProgramResult,
 };
 use pinocchio_pubkey::from_str;
 use swig_assertions::*;
-use swig_compact_instructions::InstructionIterator;
+use swig_compact_instructions::{InstructionHolder, InstructionIterator, MAX_ACCOUNTS};
 use swig_state::{
     action::{
         all::All,
         all_but_manage_authority::AllButManageAuthority,
+        close_swig_authority::CloseSwigAuthority,
         program::Program,
         program_all::ProgramAll,
         program_curated::ProgramCurated,
@@ -37,19 +35,29 @@ use swig_state::{
         Action, Permission,
     },
     role::RoleMut,
-    swig::{swig_account_signer, swig_wallet_address_signer, Swig},
+    swig::{
+        swig_account_signer, swig_wallet_address_seeds_with_bump, swig_wallet_address_signer, Swig,
+    },
     Discriminator, IntoBytes, SwigAuthenticateError, Transmutable, TransmutableMut,
 };
 
 use crate::{
+    authorization_lock::LockGuard,
     error::SwigError,
     instruction::{
         accounts::{Context, SignV2Accounts},
         SwigInstruction,
     },
-    util::hash_except,
+    isolation::IsolationGuard,
+    util::{
+        assert_system_account_invariants, hash_except,
+        rent::minimum_balance,
+        token_integrity::{hash_with_transfer_fee, transfer_fee_amount_offset},
+    },
     AccountClassification, SPL_TOKEN_2022_ID, SPL_TOKEN_ID, SYSTEM_PROGRAM_ID,
 };
+
+use super::close_token_account_v1::{read_token_2022_native_reserve, TOKEN_2022_NATIVE_MINT};
 // use swig_instructions::InstructionIterator;
 
 pub const INSTRUCTION_SYSVAR_ACCOUNT: Pubkey =
@@ -58,23 +66,77 @@ pub const INSTRUCTION_SYSVAR_ACCOUNT: Pubkey =
 /// Exclude range for token account balance field (bytes 64-72)
 const TOKEN_BALANCE_EXCLUDE_RANGE: core::ops::Range<usize> = 64..72;
 
-/// Exclude range for stake account balance field (bytes 184-192)
-const STAKE_BALANCE_EXCLUDE_RANGE: core::ops::Range<usize> = 184..192;
+// Only the reserve payload is mutable. The COption tag stays protected.
+pub(super) const TOKEN_NATIVE_RESERVE_RANGE: core::ops::Range<usize> = 113..121;
+pub(super) const WSOL_MINT: Pubkey = from_str("So11111111111111111111111111111111111111112");
+const TOKEN_EXCLUDE_RANGES: &[core::ops::Range<usize>] = &[TOKEN_BALANCE_EXCLUDE_RANGE];
+const WSOL_EXCLUDE_RANGES: &[core::ops::Range<usize>] =
+    &[TOKEN_BALANCE_EXCLUDE_RANGE, TOKEN_NATIVE_RESERVE_RANGE];
+
+/// Exclude ranges for the mutable portion of a stake account.
+///
+/// A stake account is bincode `StakeStateV2` (200 bytes):
+///   0..4    state discriminant   (0 Uninitialized, 1 Initialized, 2 Stake,
+///                                 3 RewardsPool)
+///   4..12   rent_exempt_reserve
+///   12..44  authorized staker
+///   44..76  authorized withdrawer
+///   76..124 lockup (timestamp, epoch, custodian)
+///   124..156 voter_pubkey
+///   156..164 delegated stake
+///   164..172 activation_epoch
+///   172..180 deactivation_epoch
+///   180..188 warmup_cooldown_rate
+///   188..196 credits_observed
+///   196..200 padding
+///
+/// Legitimate stake operations (delegate, deactivate, withdraw) rewrite the
+/// discriminant and the whole delegation region, so those are excluded from the
+/// integrity hash. The Meta at 4..124 — crucially the authorized staker and
+/// withdrawer, and the lockup — stays covered, so a CPI cannot re-authorize the
+/// account away from the wallet without tripping the check.
+const STAKE_STATE_EXCLUDE_RANGE: core::ops::Range<usize> = 0..4;
+const STAKE_DELEGATION_EXCLUDE_RANGE: core::ops::Range<usize> = 124..200;
 
 /// Token account field ranges
+pub(super) const TOKEN_ACCOUNT_BASE_DATA_LEN: usize = 165;
 const TOKEN_MINT_RANGE: core::ops::Range<usize> = 0..32;
 const TOKEN_AUTHORITY_RANGE: core::ops::Range<usize> = 32..64;
 const TOKEN_BALANCE_RANGE: core::ops::Range<usize> = 64..72;
-const TOKEN_STATE_INDEX: usize = 108;
+pub(super) const TOKEN_STATE_INDEX: usize = 108;
 
 /// Stake account field ranges
-const STAKE_BALANCE_RANGE: core::ops::Range<usize> = 184..192;
+const STAKE_BALANCE_RANGE: core::ops::Range<usize> = 156..164;
 
 /// Account state constants
-const TOKEN_ACCOUNT_INITIALIZED_STATE: u8 = 1;
+pub(super) const TOKEN_ACCOUNT_INITIALIZED_STATE: u8 = 1;
 
 /// Empty exclude ranges for hash_except when no exclusions are needed
 const NO_EXCLUDE_RANGES: &[core::ops::Range<usize>] = &[];
+
+/// Maximum number of accounts that can have pre-CPI snapshot hashes.
+pub(super) const MAX_ACCOUNT_SNAPSHOTS: usize = 100;
+
+// Destination flags cover every account position, independently of snapshot capacity.
+const DESTINATION_LIMIT_BITS_PER_WORD: usize = u64::BITS as usize;
+const DESTINATION_LIMIT_WORD_COUNT: usize = MAX_ACCOUNTS.div_ceil(DESTINATION_LIMIT_BITS_PER_WORD);
+
+const SYSTEM_TRANSFER_DISCRIMINATOR: u32 = 2;
+const SYSTEM_CREATE_ACCOUNT_DISCRIMINATOR: u32 = 0;
+const SYSTEM_ASSIGN_DISCRIMINATOR: u32 = 1;
+const SYSTEM_CREATE_ACCOUNT_WITH_SEED_DISCRIMINATOR: u32 = 3;
+const SYSTEM_INITIALIZE_NONCE_DISCRIMINATOR: u32 = 6;
+const SYSTEM_ALLOCATE_DISCRIMINATOR: u32 = 8;
+const SYSTEM_ALLOCATE_WITH_SEED_DISCRIMINATOR: u32 = 9;
+const SYSTEM_ASSIGN_WITH_SEED_DISCRIMINATOR: u32 = 10;
+const SYSTEM_TRANSFER_WITH_SEED_DISCRIMINATOR: u32 = 11;
+const SYSTEM_UPGRADE_NONCE_DISCRIMINATOR: u32 = 12;
+const SYSTEM_TRANSFER_DATA_LEN: usize = 12;
+const WALLET_ADDRESS_DATA_LEN: usize = 0;
+const TOKEN_TRANSFER_DISCRIMINATOR: u8 = 3;
+const TOKEN_TRANSFER_CHECKED_DISCRIMINATOR: u8 = 12;
+const TOKEN_TRANSFER_DATA_LEN: usize = 9;
+const TOKEN_TRANSFER_CHECKED_DATA_LEN: usize = 10;
 
 /// Arguments for signing a transaction with a Swig wallet.
 ///
@@ -141,9 +203,14 @@ impl<'a> SignV2<'a> {
         }
         let (inst, rest) = unsafe { data.split_at_unchecked(SignV2Args::LEN) };
         let args = unsafe { SignV2Args::load_unchecked(inst)? };
+        let instruction_payload_len = args.instruction_payload_len as usize;
+
+        if instruction_payload_len > rest.len() {
+            return Err(SwigError::InvalidSwigSignInstructionDataTooShort.into());
+        }
 
         let (instruction_payload, authority_payload) =
-            unsafe { rest.split_at_unchecked(args.instruction_payload_len as usize) };
+            unsafe { rest.split_at_unchecked(instruction_payload_len) };
 
         Ok(Self {
             args,
@@ -166,18 +233,18 @@ impl<'a> SignV2<'a> {
 /// * `all_accounts` - All accounts involved in the transaction
 /// * `data` - Raw signing instruction data
 /// * `account_classifiers` - Classifications for involved accounts
+/// * `account_snapshots` - Uninitialized integrity hashes owned by the dispatch frame
 ///
 /// # Returns
 /// * `ProgramResult` - Success or error status
-#[inline(always)]
+#[inline(never)]
 pub fn sign_v2(
     ctx: Context<SignV2Accounts>,
     all_accounts: &[AccountInfo],
     data: &[u8],
     account_classifiers: &mut [AccountClassification],
+    account_snapshots: &mut [MaybeUninit<[u8; 32]>; MAX_ACCOUNT_SNAPSHOTS],
 ) -> ProgramResult {
-    check_stack_height(1, SwigError::Cpi)?;
-
     if !matches!(
         account_classifiers[0],
         AccountClassification::ThisSwigV2 { .. }
@@ -197,30 +264,35 @@ pub fn sign_v2(
     if unsafe { *swig_account_data.get_unchecked(0) } != Discriminator::SwigConfigAccount as u8 {
         return Err(SwigError::InvalidSwigAccountDiscriminator.into());
     }
-    let (swig_header, swig_roles) = unsafe { swig_account_data.split_at_mut_unchecked(Swig::LEN) };
-    let swig = unsafe { Swig::load_mut_unchecked(swig_header)? };
-    let role = Swig::get_mut_role(sign_v2.args.role_id, swig_roles)?;
-    if role.is_none() {
+    let parts = Swig::split_parts_mut(swig_account_data)?;
+    let swig = parts.state;
+    let swig_roles = parts.roles;
+    let swig_tail: &[u8] = parts.tail;
+    // Bind the wallet slot before excluding it from personal-asset isolation.
+    let b = [swig.wallet_bump];
+    check_self_pda(
+        &swig_wallet_address_seeds_with_bump(ctx.accounts.swig.key().as_ref(), &b),
+        ctx.accounts.swig_wallet_address.key(),
+        SwigError::InvalidSeedSwigAccount,
+    )?;
+
+    let Some((role, slot)) = swig_state::authority::counter::authenticate_role(
+        swig_roles,
+        sign_v2.args.role_id,
+        all_accounts,
+        sign_v2.authority_payload,
+        sign_v2.instruction_payload,
+        false,
+    )?
+    else {
         return Err(SwigError::InvalidAuthorityNotFoundByRoleId.into());
-    }
-    let role = role.unwrap();
-    let clock = Clock::get()?;
-    let slot = clock.slot;
-    if role.authority.session_based() {
-        role.authority.authenticate_session(
-            all_accounts,
-            sign_v2.authority_payload,
-            sign_v2.instruction_payload,
-            slot,
-        )?;
-    } else {
-        role.authority.authenticate(
-            all_accounts,
-            sign_v2.authority_payload,
-            sign_v2.instruction_payload,
-            slot,
-        )?;
-    }
+    };
+
+    // Intentionally no restricted keys: SignV2 forwards existing outer signer
+    // bits in compact CPI metas in addition to the Swig wallet PDA signer.
+    let mut isolation = IsolationGuard::new(all_accounts);
+    isolation.capture_signers(ctx.accounts.swig_wallet_address.key())?;
+    isolation.capture_seeded_accounts(sign_v2.instruction_payload)?;
     let rkeys: &[&Pubkey] = &[];
     let ix_iter = InstructionIterator::new(
         all_accounts,
@@ -228,23 +300,100 @@ pub fn sign_v2(
         ctx.accounts.swig_wallet_address.key(),
         rkeys,
     )?;
-    let b = [swig.wallet_bump];
     let seeds = swig_wallet_address_signer(ctx.accounts.swig.key().as_ref(), &b);
     let signer = seeds.as_slice();
 
-    // Check if we have All or AllButManageAuthority permission to skip CPI
-    // validation
-    let has_all_permission = RoleMut::get_action_mut::<All>(role.actions, &[])?.is_some()
+    // Other roles' authorization locks bind every role, `All` included, so
+    // snapshot locked balances before any CPI on both the unrestricted and the
+    // limited paths. The signer's own locks do not restrict it; its spending
+    // captures them after execution.
+    let lock_guard = if swig_tail.is_empty() {
+        None
+    } else {
+        LockGuard::snapshot(
+            swig_tail,
+            ctx.accounts.swig,
+            all_accounts,
+            ctx.accounts.swig_wallet_address,
+            slot,
+            sign_v2.args.role_id,
+        )?
+    };
+    let has_unrestricted_sign_permission = RoleMut::get_action_mut::<All>(role.actions, &[])?
+        .is_some()
         || RoleMut::get_action_mut::<AllButManageAuthority>(role.actions, &[])?.is_some();
 
-    // Capture account snapshots before instruction execution
-    const UNINIT_HASH: MaybeUninit<[u8; 32]> = MaybeUninit::uninit();
-    let mut account_snapshots: [MaybeUninit<[u8; 32]>; 100] = [UNINIT_HASH; 100];
+    if has_unrestricted_sign_permission {
+        for (index, account) in all_accounts.iter().enumerate() {
+            if !account.is_writable() {
+                continue;
+            }
+            if index < account_classifiers.len()
+                && !matches!(account_classifiers[index], AccountClassification::None)
+            {
+                continue;
+            }
+            isolation.snapshot(index)?;
+        }
+        for ix in ix_iter {
+            let instruction = ix.map_err(|_| SwigError::InstructionExecutionError)?;
+            let check_shape = wallet_shape_can_change(&instruction);
+            if check_shape {
+                reject_wallet_address_shape_mutation(
+                    &instruction,
+                    ctx.accounts.swig_wallet_address.key(),
+                )?;
+            }
+            instruction.execute(
+                all_accounts,
+                ctx.accounts.swig_wallet_address.key(),
+                &[signer.into()],
+            )?;
+            if check_shape {
+                assert_system_account_invariants(ctx.accounts.swig_wallet_address)?;
+            }
+        }
+
+        isolation.validate()?;
+        if let Some(lock_guard) = lock_guard {
+            // Unrestricted roles have no spend limits to keep their locks
+            // within; their locks were bounded by the balance when created.
+            lock_guard.settle(
+                ctx.accounts.swig,
+                all_accounts,
+                ctx.accounts.swig_wallet_address,
+            )?;
+        }
+
+        return Ok(());
+    }
+
+    let has_program_all_permission =
+        RoleMut::get_action_mut::<ProgramAll>(role.actions, &[])?.is_some();
+    let has_program_curated_permission = !has_program_all_permission
+        && RoleMut::get_action_mut::<ProgramCurated>(role.actions, &[])?.is_some();
+    let mut check_wallet_shape = false;
+    // Charge encoded transfer amounts before the config integrity snapshot.
+    // Each CPI's actual debit is checked separately against its own transfer.
+    let destination_limits = preflight_destination_limits(
+        role.actions,
+        slot,
+        sign_v2.instruction_payload,
+        all_accounts,
+        ctx.accounts.swig_wallet_address.key(),
+        account_classifiers,
+    )?;
+    // Snapshot hashes are the pre-CPI integrity baseline for writable accounts.
+    // SignV2 permits specific balance fields to change, then verifies the rest
+    // of each protected account is unchanged after CPI execution.
+    // Fee offsets are selected once from pre-CPI extension metadata.
+    const UNINIT_FEE_OFFSET: MaybeUninit<Option<u16>> = MaybeUninit::uninit();
+    let mut token_fee_offsets = [UNINIT_FEE_OFFSET; MAX_ACCOUNT_SNAPSHOTS];
 
     let mut total_sol_spent: u64 = 0;
 
     // Build exclusion ranges for each account type for snapshots
-    for (index, account_classifier) in account_classifiers.iter().enumerate() {
+    for (index, account_classifier) in account_classifiers.iter_mut().enumerate() {
         let account = unsafe { all_accounts.get_unchecked(index) };
 
         // Only check writable accounts as read-only accounts won't modify data
@@ -262,21 +411,61 @@ pub fn sign_v2(
                 let hash = hash_except(&data, account.owner(), NO_EXCLUDE_RANGES);
                 Some(hash)
             },
-            AccountClassification::SwigTokenAccount { .. } => {
+            AccountClassification::SwigWalletAddress => {
+                // Owner and data_len are enforced by the gated H-04 checks.
+                // Hashing an always-empty system account is redundant on this path.
+                None
+            },
+            AccountClassification::SwigTokenAccount {
+                balance,
+                native_reserve,
+                ..
+            } => {
                 let data = unsafe { account.borrow_data_unchecked() };
-                // Exclude token balance field (bytes 64-72) but include owner
-                let exclude_ranges = [TOKEN_BALANCE_EXCLUDE_RANGE];
-                let hash = hash_except(&data, account.owner(), &exclude_ranges);
+                // Choose the policy once, from pre-CPI identity. Wrapped-native
+                // accounts of either token program get wrapped-SOL accounting;
+                // non-native mints keep their existing amount-only policy.
+                let native_mint = if account.owner() == &SPL_TOKEN_ID {
+                    Some(WSOL_MINT)
+                } else if account.owner() == &SPL_TOKEN_2022_ID {
+                    Some(TOKEN_2022_NATIVE_MINT)
+                } else {
+                    None
+                };
+                let exclude_ranges = if native_mint
+                    .map(|mint| data.get(TOKEN_MINT_RANGE) == Some(mint.as_slice()))
+                    .unwrap_or(false)
+                {
+                    let reserve = read_native_reserve(account.owner(), data)?;
+                    if &data[TOKEN_AUTHORITY_RANGE] != ctx.accounts.swig_wallet_address.key() {
+                        return Err(
+                            SwigAuthenticateError::PermissionDeniedTokenAccountAuthorityNotSwig
+                                .into(),
+                        );
+                    }
+                    *balance = wsol_accounted_balance(*balance, reserve, account.lamports())?;
+                    *native_reserve = Some(reserve);
+                    WSOL_EXCLUDE_RANGES
+                } else {
+                    TOKEN_EXCLUDE_RANGES
+                };
+                let fee_offset = transfer_fee_amount_offset(data, account.owner())?;
+                token_fee_offsets
+                    .get_mut(index)
+                    .ok_or(SwigError::InvalidAccountsLength)?
+                    .write(fee_offset);
+                let hash =
+                    hash_with_transfer_fee(data, account.owner(), exclude_ranges, fee_offset)?;
                 Some(hash)
             },
             AccountClassification::SwigStakeAccount { .. } => {
                 let data = unsafe { account.borrow_data_unchecked() };
                 // Exclude stake balance field (bytes 184-192) but include owner
-                let exclude_ranges = [STAKE_BALANCE_EXCLUDE_RANGE];
+                let exclude_ranges = [STAKE_STATE_EXCLUDE_RANGE, STAKE_DELEGATION_EXCLUDE_RANGE];
                 let hash = hash_except(&data, account.owner(), &exclude_ranges);
                 Some(hash)
             },
-            AccountClassification::ProgramScope { .. } => {
+            AccountClassification::None => {
                 let data = unsafe { account.borrow_data_unchecked() };
                 // For program scope, we need to get the actual program scope to know what to
                 // exclude, and include owner in hash
@@ -287,54 +476,58 @@ pub fn sign_v2(
                     let start = program_scope.balance_field_start as usize;
                     let end = program_scope.balance_field_end as usize;
                     if start < end && end <= data.len() {
+                        // Both snapshots and enforcement use this authenticated role.
+                        *account_classifier = AccountClassification::ProgramScope {
+                            balance: program_scope.read_account_balance(data)?,
+                            spent: 0,
+                        };
                         let exclude_ranges = [start..end];
                         let hash = hash_except(&data, account.owner(), &exclude_ranges);
                         Some(hash)
                     } else {
-                        None
+                        return Err(SwigError::InvalidProgramScopeBalanceFields.into());
                     }
                 } else {
+                    // Scoped accounts already have role-specific integrity checks.
+                    // Capture only accounts outside the acting role's scope.
+                    isolation.snapshot(index)?;
                     None
                 }
             },
             _ => None,
         };
 
-        if hash != None && index < 100 {
-            account_snapshots[index].write(hash.unwrap());
+        if let Some(hash) = hash {
+            if index >= MAX_ACCOUNT_SNAPSHOTS {
+                return Err(SwigError::InvalidAccountsLength.into());
+            }
+
+            account_snapshots[index].write(hash);
         }
     }
 
     for ix in ix_iter {
         if let Ok(instruction) = ix {
-            // Check CPI signing permissions if not All permission
-            if !has_all_permission {
-                // Check if swig_wallet_address account is being used as a signer for this
-                // instruction
-                let swig_wallet_address_is_signer =
-                    instruction.accounts.iter().any(|account_meta| {
-                        account_meta.pubkey == ctx.accounts.swig_wallet_address.key()
-                            && account_meta.is_signer
-                    });
+            if !has_program_all_permission && instruction.uses_swig_signer {
+                let program_id_bytes = instruction.program_id.as_ref();
+                let has_permission = (has_program_curated_permission
+                    && ProgramCurated::is_curated_program(
+                        &program_id_bytes.try_into().unwrap_or([0; 32]),
+                    ))
+                    || RoleMut::get_action_mut::<Program>(role.actions, program_id_bytes)?
+                        .is_some();
 
-                if swig_wallet_address_is_signer {
-                    // This is a CPI call where swig_wallet_address is signing - check Program
-                    // permissions
-                    let program_id_bytes = instruction.program_id.as_ref();
-
-                    // Check if we have any program permission that allows this program
-                    let has_permission =
-                        // Check for ProgramAll permission (allows any program)
-                        RoleMut::get_action_mut::<ProgramAll>(role.actions, &[])?.is_some() ||
-                        // Check for ProgramCurated permission (allows curated programs)
-                        (RoleMut::get_action_mut::<ProgramCurated>(role.actions, &[])?.is_some() && ProgramCurated::is_curated_program(&program_id_bytes.try_into().unwrap_or([0; 32]))) ||
-                        // Check for specific Program permission
-                        RoleMut::get_action_mut::<Program>(role.actions, program_id_bytes)?.is_some();
-
-                    if !has_permission {
-                        return Err(SwigAuthenticateError::PermissionDeniedMissingPermission.into());
-                    }
+                if !has_permission {
+                    return Err(SwigAuthenticateError::PermissionDeniedMissingPermission.into());
                 }
+            }
+
+            if wallet_shape_can_change(&instruction) {
+                check_wallet_shape = true;
+                reject_wallet_address_shape_mutation(
+                    &instruction,
+                    ctx.accounts.swig_wallet_address.key(),
+                )?;
             }
 
             let swig_wallet_address_balance_before = ctx.accounts.swig_wallet_address.lamports();
@@ -348,75 +541,146 @@ pub fn sign_v2(
             if swig_wallet_address_balance_after < swig_wallet_address_balance_before {
                 let amount_spent = swig_wallet_address_balance_before
                     .saturating_sub(swig_wallet_address_balance_after);
+                if account_has_destination_limit(&destination_limits, 0) {
+                    require_destination_debit(
+                        sol_transfer(&instruction, ctx.accounts.swig_wallet_address.key()),
+                        ctx.accounts.swig_wallet_address.key(),
+                        amount_spent,
+                    )?;
+                }
                 total_sol_spent = total_sol_spent.saturating_add(amount_spent);
             }
 
             // After execution, scan writable accounts once and update spent in-place
             for (account_index, classifier) in account_classifiers.iter_mut().enumerate() {
                 let account = unsafe { all_accounts.get_unchecked(account_index) };
+
                 if !account.is_writable() {
                     continue;
                 }
+
                 match classifier {
-                    AccountClassification::SwigTokenAccount { balance, spent } => {
+                    AccountClassification::SwigTokenAccount {
+                        balance,
+                        native_reserve,
+                        spent,
+                        ..
+                    } => {
                         let data = unsafe { account.borrow_data_unchecked() };
-                        if data.len() >= 72 {
-                            let current = u64::from_le_bytes(unsafe {
-                                data.get_unchecked(TOKEN_BALANCE_RANGE)
-                                    .try_into()
-                                    .unwrap_or([0; 8])
-                            });
-                            if current < *balance {
-                                let delta = (*balance).saturating_sub(current);
-                                *spent = spent.saturating_add(delta);
-                                *balance = current;
-                            } else if current > *balance {
-                                *balance = current;
+
+                        // Closure consumes the remaining tracked balance, even
+                        // when one outer CPI hides the intermediate transfer.
+                        // For WSOL this includes unsynchronized lamport deposits.
+                        if data.is_empty() || account.lamports() == 0 {
+                            if account_has_destination_limit(&destination_limits, account_index) {
+                                require_destination_debit(
+                                    token_transfer(&instruction, account.key()),
+                                    account.key(),
+                                    *balance,
+                                )?;
                             }
+                            record_token_debit(balance, spent, 0)?;
+                            continue;
                         }
+                        if data.len() < TOKEN_BALANCE_RANGE.end {
+                            continue;
+                        }
+
+                        let mut current = u64::from_le_bytes(unsafe {
+                            data.get_unchecked(TOKEN_BALANCE_RANGE)
+                                .try_into()
+                                .unwrap_or([0; 8])
+                        });
+
+                        if let Some(previous_reserve) = native_reserve {
+                            let reserve = read_native_reserve(account.owner(), data)?;
+                            if reserve != *previous_reserve {
+                                let required = minimum_balance(
+                                    &pinocchio::sysvars::rent::Rent::get()?,
+                                    data.len(),
+                                );
+                                validate_wsol_reserve_change(*previous_reserve, reserve, required)?;
+                            }
+                            // A SyncNative rent refresh changes amount and reserve
+                            // together. Charge debits in the same units before and
+                            // after CPI, including when a swap also runs in that CPI.
+                            current = wsol_accounted_balance(current, reserve, account.lamports())?;
+                            *previous_reserve = reserve;
+                        }
+
+                        if account_has_destination_limit(&destination_limits, account_index) {
+                            require_destination_debit(
+                                token_transfer(&instruction, account.key()),
+                                account.key(),
+                                balance.saturating_sub(current),
+                            )?;
+                        }
+                        record_token_debit(balance, spent, current)?;
                     },
                     AccountClassification::SwigStakeAccount {
                         state: _,
                         balance,
+                        lamports,
                         spent,
                     } => {
+                        // Lamports are checked independently of the delegated
+                        // stake amount: an undelegated stake account can be
+                        // drained by a withdrawal while the delegated amount at
+                        // STAKE_BALANCE_RANGE stays zero.
+                        let current_lamports = account.lamports();
+                        let lamports_spent = if current_lamports < *lamports {
+                            *lamports - current_lamports
+                        } else {
+                            0
+                        };
+                        *lamports = current_lamports;
+
                         let data = unsafe { account.borrow_data_unchecked() };
-                        if data.len() >= 192 {
+
+                        let stake_spent = if data.len() < STAKE_BALANCE_RANGE.end {
+                            0
+                        } else {
                             let current = u64::from_le_bytes(unsafe {
                                 data.get_unchecked(STAKE_BALANCE_RANGE)
                                     .try_into()
                                     .unwrap_or([0; 8])
                             });
-                            if current < *balance {
-                                let delta = (*balance).saturating_sub(current);
-                                *spent = spent.saturating_add(delta);
-                                *balance = current;
-                            } else if current > *balance {
-                                *balance = current;
-                            }
-                        }
+
+                            // Absolute difference: StakeLimit is documented to
+                            // apply to staking and unstaking alike, and its
+                            // `run` takes |new - old|. Counting only decreases
+                            // let a bounded role delegate without limit.
+                            let stake_spent = current.abs_diff(*balance);
+
+                            *balance = current;
+                            stake_spent
+                        };
+
+                        // Take the larger of the two rather than the sum: a
+                        // withdrawal from a delegated account reduces both, and
+                        // summing would double-count it against the limit.
+                        *spent = spent.saturating_add(lamports_spent.max(stake_spent));
                     },
-                    AccountClassification::ProgramScope {
-                        role_index: _,
-                        balance,
-                        spent,
-                    } => {
-                        let account_key = unsafe { account.key() };
-                        if let Some(program_scope) = RoleMut::get_action_mut::<ProgramScope>(
+                    AccountClassification::ProgramScope { balance, spent } => {
+                        let account_key = account.key();
+                        let Some(program_scope) = RoleMut::get_action_mut::<ProgramScope>(
                             role.actions,
                             account_key.as_ref(),
-                        )? {
-                            let data = unsafe { account.borrow_data_unchecked() };
-                            if let Ok(current) = program_scope.read_account_balance(data) {
-                                if current < *balance {
-                                    let delta = (*balance).saturating_sub(current);
-                                    *spent = spent.saturating_add(delta);
-                                    *balance = current;
-                                } else if current > *balance {
-                                    *balance = current;
-                                }
-                            }
+                        )?
+                        else {
+                            return Err(
+                                SwigAuthenticateError::PermissionDeniedMissingPermission.into()
+                            );
+                        };
+
+                        let data = unsafe { account.borrow_data_unchecked() };
+                        let current = program_scope.read_account_balance(data)?;
+
+                        if current < *balance {
+                            *spent = spent.saturating_add(*balance - current);
                         }
+
+                        *balance = current;
                     },
                     _ => {},
                 }
@@ -426,133 +690,105 @@ pub fn sign_v2(
         }
     }
 
+    // After execution, verify integrity and deduct actual spending from general limits.
     let actions = role.actions;
-    if has_all_permission {
-        return Ok(());
-    } else {
-        'account_loop: for (index, account) in account_classifiers.iter_mut().enumerate() {
-            match account {
-                AccountClassification::ThisSwigV2 { lamports } => {
-                    let account_info = unsafe { all_accounts.get_unchecked(index) };
+    for (index, account) in account_classifiers.iter_mut().enumerate() {
+        match account {
+            AccountClassification::ThisSwigV2 { .. } => {
+                // SOL spend enforcement for the Swig config account:
+                // 1. Verify writable Swig account data/owner did not change unexpectedly.
+                // 2. Verify the Swig wallet PDA remains rent-exempt after CPIs.
+                // 3. If SOL was spent, charge a general SOL limit when present.
+                // 4. Destination amounts were charged before CPI execution, and each
+                //    actual debit was checked against its own recognized transfer.
+                // 5. If SOL was spent but neither a general nor destination limit applies,
+                //    reject the instruction.
+                let account_info = unsafe { all_accounts.get_unchecked(index) };
 
-                    if account_info.is_writable() {
-                        let data = unsafe { &account_info.borrow_data_unchecked() };
-                        let current_hash =
-                            hash_except(&data, account_info.owner(), NO_EXCLUDE_RANGES);
-                        let snapshot_hash = unsafe { account_snapshots[index].assume_init_ref() };
-                        if *snapshot_hash != current_hash {
-                            return Err(SwigError::AccountDataModifiedUnexpectedly.into());
-                        }
+                if account_info.is_writable() {
+                    let data = unsafe { &account_info.borrow_data_unchecked() };
+                    let current_hash = hash_except(&data, account_info.owner(), NO_EXCLUDE_RANGES);
+                    let snapshot_hash = unsafe { account_snapshots[index].assume_init_ref() };
+                    if *snapshot_hash != current_hash {
+                        return Err(SwigError::AccountDataModifiedUnexpectedly.into());
                     }
+                }
 
-                    let current_lamports = account_info.lamports();
-                    let mut matched = false;
+                let swig_wallet_balance = ctx.accounts.swig_wallet_address.lamports();
+                let swig_wallet_rent_exempt_minimum = minimum_balance(
+                    &pinocchio::sysvars::rent::Rent::get()?,
+                    WALLET_ADDRESS_DATA_LEN,
+                );
+                if swig_wallet_balance < swig_wallet_rent_exempt_minimum {
+                    return Err(SwigAuthenticateError::PermissionDeniedInsufficientBalance.into());
+                }
 
-                    // Make sure that the swig wallet address has sufficient balance
-                    let swig_wallet_balance = ctx.accounts.swig_wallet_address.lamports();
-                    let swig_wallet_rent_exempt_minimum = pinocchio::sysvars::rent::Rent::get()?
-                        .minimum_balance(ctx.accounts.swig_wallet_address.data_len());
-                    if swig_wallet_balance < swig_wallet_rent_exempt_minimum {
-                        return Err(
-                            SwigAuthenticateError::PermissionDeniedInsufficientBalance.into()
-                        );
-                    }
+                if total_sol_spent == 0 {
+                    continue;
+                }
 
-                    if total_sol_spent > 0 {
-                        // First check general SOL limits
-                        let mut general_limit_applied = false;
+                consume_general_sol_limit(
+                    actions,
+                    total_sol_spent,
+                    slot,
+                    account_has_destination_limit(&destination_limits, index),
+                )?;
 
-                        if let Some(action) = RoleMut::get_action_mut::<SolLimit>(actions, &[])? {
-                            action.run(total_sol_spent)?;
-                            general_limit_applied = true;
-                        } else if let Some(action) =
-                            RoleMut::get_action_mut::<SolRecurringLimit>(actions, &[])?
-                        {
-                            action.run(total_sol_spent, slot)?;
-                            general_limit_applied = true;
-                        }
+                continue;
+            },
+            AccountClassification::SwigTokenAccount {
+                spent,
+                native_reserve,
+                mint: original_mint,
+                ..
+            } => {
+                let account_info = unsafe { all_accounts.get_unchecked(index) };
+                let data = unsafe { &account_info.borrow_data_unchecked() };
 
-                        // Only check destination limits if they exist
-                        if has_sol_destination_limits(actions)? {
-                            let mut destination_limit_applied = false;
-                            // Process SOL transfers using zero-copy callback approach
-                            process_sol_transfers(
-                                sign_v2.instruction_payload,
-                                ctx.accounts.swig_wallet_address.key(),
-                                all_accounts,
-                                ctx.accounts.swig_wallet_address.key(),
-                                |destination_pubkey, amount| -> Result<bool, ProgramError> {
-                                    let dest_pubkey = destination_pubkey.as_ref();
-
-                                    // First check recurring destination limits (higher precedence)
-                                    if let Some(dest_action) = RoleMut::get_action_mut::<
-                                        SolRecurringDestinationLimit,
-                                    >(
-                                        actions, dest_pubkey
-                                    )? {
-                                        dest_action.run(amount, slot)?;
-                                        destination_limit_applied = true;
-                                        return Ok(false); // Stop processing
-                                                          // after first match
-                                    }
-
-                                    // Then check non-recurring destination limits
-                                    if let Some(dest_action) = RoleMut::get_action_mut::<
-                                        SolDestinationLimit,
-                                    >(
-                                        actions, dest_pubkey
-                                    )? {
-                                        dest_action.run(amount)?;
-                                        destination_limit_applied = true;
-                                        return Ok(false); // Stop processing
-                                                          // after first match
-                                    }
-
-                                    Ok(true) // Continue processing
-                                },
-                            )?;
-
-                            // If destination limits exist but none matched, that's an error
-                            if !destination_limit_applied {
-                                return Err(
-                                    SwigAuthenticateError::PermissionDeniedMissingPermission.into(),
-                                );
-                            }
-                        }
-
-                        // If we have general limits OR destination limits exist, continue
-                        if general_limit_applied || has_sol_destination_limits(actions)? {
-                            continue;
-                        }
-
+                // The on-chain token program resizes closed accounts to zero bytes,
+                // while its native test processor retains zeroed data. Both forms
+                // drain the account's lamports and assign it to the system program.
+                let mint = if data.is_empty() || account_info.lamports() == 0 {
+                    let has_close_permission =
+                        RoleMut::get_action_mut::<CloseSwigAuthority>(actions, &[])?.is_some();
+                    if !has_close_permission {
                         return Err(SwigAuthenticateError::PermissionDeniedMissingPermission.into());
                     }
-                },
-                AccountClassification::SwigTokenAccount { balance, .. } => {
-                    let account_info = unsafe { all_accounts.get_unchecked(index) };
+                    if account_info.lamports() != 0 || account_info.owner() != &SYSTEM_PROGRAM_ID {
+                        return Err(SwigError::AccountDataModifiedUnexpectedly.into());
+                    }
 
-                    // Only validate snapshots for writable accounts
+                    // Closing erases mint data but does not erase earlier debits.
+                    // Use the pre-CPI identity for every token spending policy.
+                    original_mint.as_slice()
+                } else {
+                    if data.len() < TOKEN_ACCOUNT_BASE_DATA_LEN {
+                        return Err(SwigError::AccountDataModifiedUnexpectedly.into());
+                    }
+
                     if account_info.is_writable() {
-                        let data = unsafe { &account_info.borrow_data_unchecked() };
-                        let exclude_ranges = [TOKEN_BALANCE_EXCLUDE_RANGE];
-                        let current_hash =
-                            hash_except(&data, account_info.owner(), &exclude_ranges);
+                        let exclude_ranges = if native_reserve.is_some() {
+                            WSOL_EXCLUDE_RANGES
+                        } else {
+                            TOKEN_EXCLUDE_RANGES
+                        };
+                        let current_hash = hash_with_transfer_fee(
+                            data,
+                            account_info.owner(),
+                            exclude_ranges,
+                            // Every writable SwigTokenAccount saved this offset with its hash.
+                            unsafe { *token_fee_offsets[index].assume_init_ref() },
+                        )
+                        .map_err(|_| SwigError::AccountDataModifiedUnexpectedly)?;
                         let snapshot_hash = unsafe { account_snapshots[index].assume_init_ref() };
                         if *snapshot_hash != current_hash {
                             return Err(SwigError::AccountDataModifiedUnexpectedly.into());
                         }
                     }
 
-                    let data = unsafe { &account_info.borrow_data_unchecked() };
                     let mint = unsafe { data.get_unchecked(TOKEN_MINT_RANGE) };
                     let state = unsafe { *data.get_unchecked(TOKEN_STATE_INDEX) };
-
                     let authority = unsafe { data.get_unchecked(TOKEN_AUTHORITY_RANGE) };
-                    let current_token_balance = u64::from_le_bytes(unsafe {
-                        data.get_unchecked(TOKEN_BALANCE_RANGE)
-                            .try_into()
-                            .map_err(|_| ProgramError::InvalidAccountData)?
-                    });
 
                     if authority != ctx.accounts.swig_wallet_address.key() {
                         return Err(
@@ -567,181 +803,240 @@ pub fn sign_v2(
                         );
                     }
 
-                    // Find the cumulative amount spent for this token account
-                    let mut total_token_spent: u64 = 0;
-                    if let AccountClassification::SwigTokenAccount { balance: _, spent } = account {
-                        total_token_spent = *spent;
-                    }
+                    mint
+                };
 
-                    if total_token_spent > 0 {
-                        // Check token destination limits for outgoing transfers using zero-copy
-                        // approach
-                        let source_account_key = unsafe { all_accounts.get_unchecked(index) }.key();
-                        let mut destination_limit_applied = false;
-
-                        process_token_destinations(
-                            sign_v2.instruction_payload,
-                            source_account_key,
-                            all_accounts,
-                            ctx.accounts.swig_wallet_address.key(),
-                            |destination| -> Result<bool, ProgramError> {
-                                // Create the combined key [mint + destination] for matching
-                                let mut combined_key = [0u8; 64];
-                                combined_key[..32].copy_from_slice(mint);
-                                combined_key[32..].copy_from_slice(destination.as_ref());
-
-                                // First check recurring destination limits
-                                if let Some(action) = RoleMut::get_action_mut::<
-                                    TokenRecurringDestinationLimit,
-                                >(
-                                    actions, &combined_key
-                                )? {
-                                    action.run(total_token_spent, slot)?;
-                                    destination_limit_applied = true;
-                                    return Ok(false); // Stop processing after
-                                                      // first match
-                                }
-
-                                // Then check non-recurring destination limits
-                                if let Some(action) = RoleMut::get_action_mut::<
-                                    TokenDestinationLimit,
-                                >(
-                                    actions, &combined_key
-                                )? {
-                                    action.run(total_token_spent)?;
-                                    destination_limit_applied = true;
-                                    return Ok(false); // Stop processing after
-                                                      // first match
-                                }
-
-                                Ok(true) // Continue processing
-                            },
-                        )?;
-
-                        // If a destination limit was applied, continue to next account
-                        if destination_limit_applied {
-                            continue 'account_loop;
-                        }
-
-                        // Check regular token limits for outgoing transfers
-                        if let Some(action) = RoleMut::get_action_mut::<TokenLimit>(actions, mint)?
-                        {
-                            action.run(total_token_spent)?;
-                            continue;
-                        } else if let Some(action) =
-                            RoleMut::get_action_mut::<TokenRecurringLimit>(actions, mint)?
-                        {
-                            action.run(total_token_spent, slot)?;
-                            continue;
-                        }
-                        return Err(SwigAuthenticateError::PermissionDeniedMissingPermission.into());
-                    }
-                },
-                AccountClassification::SwigStakeAccount {
-                    state: _,
-                    balance,
-                    spent,
-                } => {
-                    let account_info = unsafe { all_accounts.get_unchecked(index) };
-
-                    // Only validate snapshots for writable accounts
-                    if account_info.is_writable() {
-                        let data = unsafe { &account_info.borrow_data_unchecked() };
-                        let exclude_ranges = [STAKE_BALANCE_EXCLUDE_RANGE];
-                        let current_hash =
-                            hash_except(&data, account_info.owner(), &exclude_ranges);
-                        let snapshot_hash = unsafe { account_snapshots[index].assume_init_ref() };
-                        if *snapshot_hash != current_hash {
-                            return Err(SwigError::AccountDataModifiedUnexpectedly.into());
-                        }
-                    }
-
-                    // Validate stake spending permissions if any stake was spent
-                    if *spent > 0 {
-                        if let Some(action) = RoleMut::get_action_mut::<StakeLimit>(actions, &[])? {
-                            action.run(*spent)?;
-                            continue;
-                        } else if let Some(action) =
-                            RoleMut::get_action_mut::<StakeRecurringLimit>(actions, &[])?
-                        {
-                            action.run(*spent, slot)?;
-                            continue;
-                        }
-                        return Err(SwigAuthenticateError::PermissionDeniedMissingPermission.into());
-                    }
-
+                let total_token_spent = *spent;
+                if total_token_spent == 0 {
                     continue;
-                },
-                AccountClassification::ProgramScope {
-                    role_index,
-                    balance,
-                    ..
-                } => {
-                    let account_info = unsafe { all_accounts.get_unchecked(index) };
+                }
 
-                    // Get the role with the ProgramScope action using the account key (target_account)
-                    let account_key = unsafe { all_accounts.get_unchecked(index).key() };
-                    let program_scope =
-                        RoleMut::get_action_mut::<ProgramScope>(actions, account_key.as_ref())?;
+                consume_general_token_limit(
+                    actions,
+                    mint,
+                    total_token_spent,
+                    slot,
+                    account_has_destination_limit(&destination_limits, index),
+                )?;
 
-                    match program_scope {
-                        Some(program_scope) => {
-                            // The target_account verification is now implicit in the match_data check
-                            // that happens in get_action_mut, so we don't need to check again
+                continue;
+            },
+            AccountClassification::SwigStakeAccount { spent, .. } => {
+                let account_info = unsafe { all_accounts.get_unchecked(index) };
 
-                            // Get the current balance by using the program_scope's
-                            // read_account_balance method
-                            let data = unsafe { account_info.borrow_data_unchecked() };
-
-                            // Check if balance field range is valid
-                            if program_scope.balance_field_end - program_scope.balance_field_start
-                                > 0
-                                && program_scope.balance_field_end as usize <= data.len()
-                            {
-                                // Only validate snapshots for writable accounts
-                                if account_info.is_writable() {
-                                    // Hash the data excluding the balance field but including owner
-                                    let exclude_ranges =
-                                        [program_scope.balance_field_start as usize
-                                            ..program_scope.balance_field_end as usize];
-                                    let current_hash =
-                                        hash_except(&data, account_info.owner(), &exclude_ranges);
-                                    let snapshot_hash =
-                                        unsafe { account_snapshots[index].assume_init_ref() };
-                                    if *snapshot_hash != current_hash {
-                                        return Err(
-                                            SwigError::AccountDataModifiedUnexpectedly.into()
-                                        );
-                                    }
-                                }
-
-                                let mut total_program_scope_spent: u128 = 0;
-                                if let AccountClassification::ProgramScope {
-                                    role_index: _,
-                                    balance: _,
-                                    spent,
-                                } = account
-                                {
-                                    total_program_scope_spent = *spent;
-                                }
-
-                                program_scope.run(total_program_scope_spent, Some(slot))?;
-                            } else {
-                                return Err(SwigError::InvalidProgramScopeBalanceFields.into());
-                            }
-                        },
-                        None => {
-                            return Err(
-                                SwigAuthenticateError::PermissionDeniedMissingPermission.into()
-                            );
-                        },
+                if account_info.is_writable() {
+                    let data = unsafe { &account_info.borrow_data_unchecked() };
+                    let exclude_ranges =
+                        [STAKE_STATE_EXCLUDE_RANGE, STAKE_DELEGATION_EXCLUDE_RANGE];
+                    let current_hash = hash_except(&data, account_info.owner(), &exclude_ranges);
+                    let snapshot_hash = unsafe { account_snapshots[index].assume_init_ref() };
+                    if *snapshot_hash != current_hash {
+                        return Err(SwigError::AccountDataModifiedUnexpectedly.into());
                     }
+                }
 
+                let total_stake_spent = *spent;
+                if total_stake_spent == 0 {
                     continue;
-                },
-                _ => {},
-            }
+                }
+
+                // StakeAll grants uncapped stake authority, so it short-circuits
+                // the limit actions and needs no accounting.
+                if RoleMut::get_action_mut::<StakeAll>(actions, &[])?.is_some() {
+                    continue;
+                }
+
+                // Stake general limits follow the pair rule. (StakeAll
+                // short-circuits above; locks cover only SOL and tokens, so
+                // stake capacity reservations cannot occur.)
+                let stake_one_shot_charged =
+                    charge_general_stake_limit(actions, total_stake_spent)?;
+                let stake_recurring_charged =
+                    charge_general_stake_recurring_limit(actions, total_stake_spent, slot)?;
+                if !stake_one_shot_charged && !stake_recurring_charged {
+                    return Err(SwigAuthenticateError::PermissionDeniedMissingPermission.into());
+                }
+            },
+            AccountClassification::SwigWalletAddress => {
+                continue;
+            },
+            AccountClassification::ProgramScope { spent, .. } => {
+                let account_info = unsafe { all_accounts.get_unchecked(index) };
+                let Some(program_scope) =
+                    RoleMut::get_action_mut::<ProgramScope>(actions, account_info.key().as_ref())?
+                else {
+                    return Err(SwigAuthenticateError::PermissionDeniedMissingPermission.into());
+                };
+
+                let data = unsafe { account_info.borrow_data_unchecked() };
+                let balance_field_start = program_scope.balance_field_start as usize;
+                let balance_field_end = program_scope.balance_field_end as usize;
+
+                if balance_field_start >= balance_field_end || balance_field_end > data.len() {
+                    return Err(SwigError::InvalidProgramScopeBalanceFields.into());
+                }
+
+                if account_info.is_writable() {
+                    let exclude_ranges = [balance_field_start..balance_field_end];
+                    let current_hash = hash_except(&data, account_info.owner(), &exclude_ranges);
+                    let snapshot_hash = unsafe { account_snapshots[index].assume_init_ref() };
+                    if *snapshot_hash != current_hash {
+                        return Err(SwigError::AccountDataModifiedUnexpectedly.into());
+                    }
+                }
+
+                let total_program_scope_spent = *spent;
+                if total_program_scope_spent == 0 {
+                    continue;
+                }
+
+                program_scope.run(total_program_scope_spent, Some(slot))?;
+                continue;
+            },
+            _ => {},
         }
+    }
+
+    if check_wallet_shape {
+        assert_system_account_invariants(ctx.accounts.swig_wallet_address)?;
+    }
+
+    isolation.validate()?;
+    // Limits were charged above. Capture the signer's locks with this
+    // transaction's net outflow, then require its remaining locks to fit what
+    // its limits still let it spend, so it cannot hold a reservation it could
+    // never spend.
+    if let Some(lock_guard) = lock_guard {
+        lock_guard.settle(
+            ctx.accounts.swig,
+            all_accounts,
+            ctx.accounts.swig_wallet_address,
+        )?;
+        lock_guard.check_signer_within_limits(
+            ctx.accounts.swig,
+            sign_v2.args.role_id,
+            actions,
+            slot,
+        )?;
+    }
+    Ok(())
+}
+
+/// Reads the wrapped-native reserve for a token account of either token
+/// program. Both keep the legacy base layout with the reserve behind the
+/// `is_native` COption tag at bytes 109..121, but Token-2022 accounts may
+/// carry trailing extension data, so only the base prefix is validated there.
+pub(super) fn read_native_reserve(owner: &Pubkey, data: &[u8]) -> Result<u64, ProgramError> {
+    if owner == &SPL_TOKEN_ID {
+        read_wsol_reserve(owner, data)
+    } else {
+        read_token_2022_native_reserve(data)
+    }
+}
+
+/// The reserve exception is limited to the wrapped-native mints. For the
+/// legacy program this is the exact 165-byte layout; check every byte of the
+/// option tag either way, since the pinned zero-copy token accessor only
+/// inspects its first byte and is not a canonical option decoder.
+pub(super) fn read_wsol_reserve(owner: &Pubkey, data: &[u8]) -> Result<u64, ProgramError> {
+    if owner != &SPL_TOKEN_ID
+        || data.len() != TOKEN_ACCOUNT_BASE_DATA_LEN
+        || data[TOKEN_MINT_RANGE] != WSOL_MINT
+        || data[TOKEN_STATE_INDEX] != TOKEN_ACCOUNT_INITIALIZED_STATE
+        || data[109..113] != [1, 0, 0, 0]
+    {
+        return Err(SwigError::AccountDataModifiedUnexpectedly.into());
+    }
+    Ok(u64::from_le_bytes(
+        data[TOKEN_NATIVE_RESERVE_RANGE]
+            .try_into()
+            .map_err(|_| SwigError::AccountDataModifiedUnexpectedly)?,
+    ))
+}
+
+fn validate_wsol_reserve_change(before: u64, after: u64, required: u64) -> ProgramResult {
+    // Accounts need not be synchronized in every transaction. If a refresh did
+    // occur, accept only the network's current minimum, in either direction.
+    if after != before && after != required {
+        return Err(SwigError::AccountDataModifiedUnexpectedly.into());
+    }
+    Ok(())
+}
+
+pub(super) fn wsol_accounted_balance(
+    amount: u64,
+    reserve: u64,
+    lamports: u64,
+) -> Result<u64, ProgramError> {
+    let accounted = amount
+        .checked_add(reserve)
+        .ok_or(SwigError::AccountDataModifiedUnexpectedly)?;
+    // Validate token bookkeeping, but include unsynchronized SOL in spending.
+    if accounted > lamports {
+        return Err(SwigError::AccountDataModifiedUnexpectedly.into());
+    }
+    Ok(lamports)
+}
+
+// Track gross debits across CPI boundaries; credits cannot erase prior spend.
+fn record_token_debit(balance: &mut u64, spent: &mut u64, current: u64) -> ProgramResult {
+    let debit = balance.saturating_sub(current);
+    let total = spent
+        .checked_add(debit)
+        .ok_or(SwigError::AccountDataModifiedUnexpectedly)?;
+    *spent = total;
+    *balance = current;
+    Ok(())
+}
+
+fn wallet_shape_can_change(instruction: &swig_compact_instructions::InstructionHolder) -> bool {
+    if *instruction.program_id == SYSTEM_PROGRAM_ID {
+        if instruction.data.len() < 4 {
+            return true;
+        }
+        let discriminator = u32::from_le_bytes([
+            instruction.data[0],
+            instruction.data[1],
+            instruction.data[2],
+            instruction.data[3],
+        ]);
+        return discriminator != SYSTEM_TRANSFER_DISCRIMINATOR
+            && discriminator != SYSTEM_TRANSFER_WITH_SEED_DISCRIMINATOR;
+    }
+    *instruction.program_id != SPL_TOKEN_ID && *instruction.program_id != SPL_TOKEN_2022_ID
+}
+
+fn reject_wallet_address_shape_mutation(
+    instruction: &swig_compact_instructions::InstructionHolder,
+    wallet: &Pubkey,
+) -> ProgramResult {
+    if *instruction.program_id != SYSTEM_PROGRAM_ID || instruction.data.len() < 4 {
+        return Ok(());
+    }
+
+    let discriminator = u32::from_le_bytes([
+        instruction.data[0],
+        instruction.data[1],
+        instruction.data[2],
+        instruction.data[3],
+    ]);
+    let target_index = match discriminator {
+        SYSTEM_CREATE_ACCOUNT_DISCRIMINATOR | SYSTEM_CREATE_ACCOUNT_WITH_SEED_DISCRIMINATOR => 1,
+        SYSTEM_ASSIGN_DISCRIMINATOR
+        | SYSTEM_INITIALIZE_NONCE_DISCRIMINATOR
+        | SYSTEM_ALLOCATE_DISCRIMINATOR
+        | SYSTEM_ALLOCATE_WITH_SEED_DISCRIMINATOR
+        | SYSTEM_ASSIGN_WITH_SEED_DISCRIMINATOR
+        | SYSTEM_UPGRADE_NONCE_DISCRIMINATOR => 0,
+        _ => return Ok(()),
+    };
+
+    if instruction
+        .accounts
+        .get(target_index)
+        .is_some_and(|account| account.pubkey == wallet)
+    {
+        return Err(SwigError::WalletAddressInvariantViolation.into());
     }
 
     Ok(())
@@ -777,6 +1072,257 @@ fn has_sol_destination_limits(actions_data: &[u8]) -> Result<bool, ProgramError>
     Ok(false)
 }
 
+/// Checks if the role has token destination limits configured for a mint.
+pub(super) fn has_token_destination_limits(
+    actions_data: &[u8],
+    token_mint: &[u8],
+) -> Result<bool, ProgramError> {
+    let mut cursor = 0;
+    while cursor < actions_data.len() {
+        if cursor + Action::LEN > actions_data.len() {
+            break;
+        }
+
+        let action =
+            unsafe { Action::load_unchecked(&actions_data[cursor..cursor + Action::LEN])? };
+        let permission = action.permission()?;
+        let action_start = cursor + Action::LEN;
+        let boundary = action.boundary() as usize;
+
+        if (permission == Permission::TokenDestinationLimit
+            || permission == Permission::TokenRecurringDestinationLimit)
+            && boundary >= action_start + 32
+            && actions_data.len() >= action_start + 32
+            && token_mint == &actions_data[action_start..action_start + 32]
+        {
+            return Ok(true);
+        }
+
+        cursor = boundary;
+    }
+
+    Ok(false)
+}
+
+/// Charges the debit against the role's stake one-shot limit, if present.
+/// Returns whether an action was found and charged.
+#[inline]
+fn charge_general_stake_limit(actions: &mut [u8], amount: u64) -> Result<bool, ProgramError> {
+    match RoleMut::get_action_mut::<StakeLimit>(actions, &[])? {
+        Some(action) => {
+            action.run(amount)?;
+            Ok(true)
+        },
+        None => Ok(false),
+    }
+}
+
+/// Charges the debit against the role's stake recurring limit, if present.
+/// Returns whether an action was found and charged.
+#[inline]
+fn charge_general_stake_recurring_limit(
+    actions: &mut [u8],
+    amount: u64,
+    slot: u64,
+) -> Result<bool, ProgramError> {
+    match RoleMut::get_action_mut::<StakeRecurringLimit>(actions, &[])? {
+        Some(action) => {
+            action.run(amount, slot)?;
+            Ok(true)
+        },
+        None => Ok(false),
+    }
+}
+
+fn consume_general_sol_limit(
+    actions: &mut [u8],
+    spent: u64,
+    slot: u64,
+    has_destination_limit: bool,
+) -> ProgramResult {
+    let mut general_limit_applied = false;
+    if let Some(action) = RoleMut::get_action_mut::<SolLimit>(actions, &[])? {
+        action.run(spent)?;
+        general_limit_applied = true;
+    }
+    if let Some(action) = RoleMut::get_action_mut::<SolRecurringLimit>(actions, &[])? {
+        action.run(spent, slot)?;
+        general_limit_applied = true;
+    }
+
+    if !general_limit_applied && !has_destination_limit {
+        return Err(SwigAuthenticateError::PermissionDeniedMissingPermission.into());
+    }
+
+    Ok(())
+}
+
+#[inline(always)]
+fn consume_general_token_limit(
+    actions: &mut [u8],
+    mint: &[u8],
+    spent: u64,
+    slot: u64,
+    has_destination_limit: bool,
+) -> ProgramResult {
+    let mut general_limit_applied = false;
+    if let Some(action) = RoleMut::get_action_mut::<TokenLimit>(actions, mint)? {
+        action.run(spent)?;
+        general_limit_applied = true;
+    }
+    if let Some(action) = RoleMut::get_action_mut::<TokenRecurringLimit>(actions, mint)? {
+        action.run(spent, slot)?;
+        general_limit_applied = true;
+    }
+
+    if !general_limit_applied && !has_destination_limit {
+        return Err(SwigAuthenticateError::PermissionDeniedMissingPermission.into());
+    }
+
+    Ok(())
+}
+
+// Division selects the u64 word; remainder selects the account's bit within it.
+// A set bit means this account requires destination-limit enforcement.
+// Preflight bounds account indexes by MAX_ACCOUNTS before these lookups.
+#[inline(always)]
+fn account_has_destination_limit(
+    destination_limits: &[u64; DESTINATION_LIMIT_WORD_COUNT],
+    account_index: usize,
+) -> bool {
+    let word_index = account_index / DESTINATION_LIMIT_BITS_PER_WORD;
+    let bit_mask = 1u64 << (account_index % DESTINATION_LIMIT_BITS_PER_WORD);
+    destination_limits[word_index] & bit_mask != 0
+}
+
+// Destination accounting is independent of observed debits, including self-transfers.
+// Finish these config mutations before taking the protected-account snapshots.
+#[inline(always)]
+fn preflight_destination_limits(
+    actions: &mut [u8],
+    slot: u64,
+    instruction_payload: &[u8],
+    all_accounts: &[AccountInfo],
+    signer: &Pubkey,
+    classifiers: &[AccountClassification],
+) -> Result<[u64; DESTINATION_LIMIT_WORD_COUNT], ProgramError> {
+    if classifiers.len() > MAX_ACCOUNTS || classifiers.len() > all_accounts.len() {
+        return Err(SwigError::InvalidAccountsLength.into());
+    }
+    let mut destination_limits = [0u64; DESTINATION_LIMIT_WORD_COUNT];
+    for (index, classifier) in classifiers.iter().enumerate() {
+        match classifier {
+            AccountClassification::ThisSwigV2 { .. } => {
+                if has_sol_destination_limits(actions)? {
+                    // Mark wallet SOL for destination checks after each CPI.
+                    // Division selects the word; remainder selects the bit.
+                    // Shifting 1 creates its mask; OR sets the bit while preserving
+                    // every other account's flag.
+                    destination_limits[index / DESTINATION_LIMIT_BITS_PER_WORD] |=
+                        1u64 << (index % DESTINATION_LIMIT_BITS_PER_WORD);
+                    process_sol_transfers(
+                        instruction_payload,
+                        signer,
+                        all_accounts,
+                        signer,
+                        |destination_pubkey, amount| {
+                            let dest_pubkey = destination_pubkey.as_ref();
+                            let mut matched = false;
+
+                            if let Some(action) = RoleMut::get_action_mut::<
+                                SolRecurringDestinationLimit,
+                            >(
+                                actions, dest_pubkey
+                            )? {
+                                action.run(amount, slot)?;
+                                matched = true;
+                            }
+
+                            if let Some(action) = RoleMut::get_action_mut::<SolDestinationLimit>(
+                                actions,
+                                dest_pubkey,
+                            )? {
+                                action.run(amount)?;
+                                matched = true;
+                            }
+
+                            if matched {
+                                Ok(())
+                            } else {
+                                Err(SwigAuthenticateError::PermissionDeniedMissingPermission.into())
+                            }
+                        },
+                    )?;
+                }
+            },
+            AccountClassification::SwigTokenAccount { mint, .. } => {
+                if has_token_destination_limits(actions, mint)? {
+                    // Mark this token account for destination checks after each CPI.
+                    // Division selects the word; remainder selects the bit.
+                    // Shifting 1 creates its mask; OR sets the bit while preserving
+                    // every other account's flag.
+                    destination_limits[index / DESTINATION_LIMIT_BITS_PER_WORD] |=
+                        1u64 << (index % DESTINATION_LIMIT_BITS_PER_WORD);
+                    process_token_destinations(
+                        instruction_payload,
+                        all_accounts[index].key(),
+                        all_accounts,
+                        signer,
+                        |destination, amount| {
+                            let mut combined_key = [0u8; 64];
+                            combined_key[..32].copy_from_slice(mint);
+                            combined_key[32..].copy_from_slice(destination.as_ref());
+                            let mut matched = false;
+
+                            if let Some(action) = RoleMut::get_action_mut::<
+                                TokenRecurringDestinationLimit,
+                            >(
+                                actions, &combined_key
+                            )? {
+                                action.run(amount, slot)?;
+                                matched = true;
+                            }
+
+                            if let Some(action) = RoleMut::get_action_mut::<TokenDestinationLimit>(
+                                actions,
+                                &combined_key,
+                            )? {
+                                action.run(amount)?;
+                                matched = true;
+                            }
+
+                            if matched {
+                                Ok(())
+                            } else {
+                                Err(SwigAuthenticateError::PermissionDeniedMissingPermission.into())
+                            }
+                        },
+                    )?;
+                }
+            },
+            _ => {},
+        }
+    }
+    Ok(destination_limits)
+}
+
+// A transfer elsewhere in the batch cannot explain this CPI's debit. Self-transfers
+// consume destination quota but cannot explain any balance loss.
+#[inline(always)]
+fn require_destination_debit(
+    transfer: Option<(&Pubkey, u64)>,
+    source: &Pubkey,
+    debit: u64,
+) -> ProgramResult {
+    if debit == 0 {
+        return Ok(());
+    }
+    match transfer {
+        Some((destination, amount)) if destination != source && amount == debit => Ok(()),
+        _ => Err(SwigAuthenticateError::PermissionDeniedMissingPermission.into()),
+    }
+}
+
 /// Processes SOL transfer destinations and amounts from instruction payload
 /// using a callback. This zero-copy approach avoids allocations by calling the
 /// provided function for each transfer.
@@ -798,61 +1344,75 @@ fn process_sol_transfers<F>(
     mut callback: F,
 ) -> Result<(), ProgramError>
 where
-    F: FnMut(&Pubkey, u64) -> Result<bool, ProgramError>, /* Returns true to continue, false to
-                                                           * stop */
+    F: FnMut(&Pubkey, u64) -> Result<(), ProgramError>,
 {
-    // Parse the instruction payload using the instruction iterator
-    let restricted_keys: &[&Pubkey] = &[]; // No restricted keys for this use case
+    let source_account_bytes = source_account.as_ref();
+    let restricted_keys: &[&Pubkey] = &[];
     let mut instruction_iter =
         InstructionIterator::new(all_accounts, instruction_payload, signer, restricted_keys)?;
 
-    while let Some(instruction) = instruction_iter.next() {
+    while let Some(instruction) = instruction_iter.next_inspection() {
         let instruction = instruction?;
 
-        // Check if this is a System Program instruction
-        if *instruction.program_id == crate::SYSTEM_PROGRAM_ID {
-            // Check if this is a Transfer instruction (discriminator = 2)
-            if instruction.data.len() >= 12
-                && u32::from_le_bytes([
-                    instruction.data[0],
-                    instruction.data[1],
-                    instruction.data[2],
-                    instruction.data[3],
-                ]) == 2
-            {
-                // System Program Transfer instruction layout:
-                // - accounts[0]: source account (funding account)
-                // - accounts[1]: destination account (recipient)
-                // - data[4..12]: amount (u64 little-endian)
-                if instruction.accounts.len() >= 2 {
-                    let source_pubkey = &instruction.accounts[0].pubkey;
-
-                    // Check if this transfer is from our source account
-                    if *source_pubkey == source_account.as_ref() {
-                        let destination_pubkey = instruction.accounts[1].pubkey;
-                        let amount = u64::from_le_bytes([
-                            instruction.data[4],
-                            instruction.data[5],
-                            instruction.data[6],
-                            instruction.data[7],
-                            instruction.data[8],
-                            instruction.data[9],
-                            instruction.data[10],
-                            instruction.data[11],
-                        ]);
-
-                        // Call the callback with the transfer data
-                        if !callback(destination_pubkey, amount)? {
-                            return Ok(()); // Early exit if callback returns
-                                           // false
-                        }
-                    }
-                }
-            }
+        if *instruction.program_id != crate::SYSTEM_PROGRAM_ID {
+            continue;
         }
+
+        if instruction.data.len() < SYSTEM_TRANSFER_DATA_LEN {
+            continue;
+        }
+
+        let discriminator = u32::from_le_bytes([
+            instruction.data[0],
+            instruction.data[1],
+            instruction.data[2],
+            instruction.data[3],
+        ]);
+
+        if discriminator != SYSTEM_TRANSFER_DISCRIMINATOR {
+            continue;
+        }
+
+        if instruction.indexes.len() < 2 {
+            continue;
+        }
+
+        if all_accounts[instruction.indexes[0] as usize].key() != source_account_bytes {
+            continue;
+        }
+
+        let destination_pubkey = all_accounts[instruction.indexes[1] as usize].key();
+        let amount = u64::from_le_bytes([
+            instruction.data[4],
+            instruction.data[5],
+            instruction.data[6],
+            instruction.data[7],
+            instruction.data[8],
+            instruction.data[9],
+            instruction.data[10],
+            instruction.data[11],
+        ]);
+
+        callback(destination_pubkey, amount)?;
     }
 
     Ok(())
+}
+
+fn sol_transfer<'a>(
+    instruction: &'a InstructionHolder,
+    source: &Pubkey,
+) -> Option<(&'a Pubkey, u64)> {
+    if *instruction.program_id != SYSTEM_PROGRAM_ID
+        || instruction.data.len() < SYSTEM_TRANSFER_DATA_LEN
+        || instruction.accounts.len() < 2
+        || instruction.accounts[0].pubkey != source
+        || instruction.data[..4] != SYSTEM_TRANSFER_DISCRIMINATOR.to_le_bytes()
+    {
+        return None;
+    }
+    let amount = u64::from_le_bytes(instruction.data[4..12].try_into().ok()?);
+    Some((instruction.accounts[1].pubkey, amount))
 }
 
 /// Processes token destination accounts from instruction payload using a
@@ -876,43 +1436,155 @@ fn process_token_destinations<F>(
     mut callback: F,
 ) -> Result<(), ProgramError>
 where
-    F: FnMut(&Pubkey) -> Result<bool, ProgramError>, // Returns true to continue, false to stop
+    F: FnMut(&Pubkey, u64) -> Result<(), ProgramError>,
 {
-    // Parse the instruction payload using the instruction iterator
-    let restricted_keys: &[&Pubkey] = &[]; // No restricted keys for this use case
+    let source_account_bytes = source_account.as_ref();
+    let restricted_keys: &[&Pubkey] = &[];
     let mut instruction_iter =
         InstructionIterator::new(all_accounts, instruction_payload, signer, restricted_keys)?;
 
-    while let Some(instruction) = instruction_iter.next() {
+    while let Some(instruction) = instruction_iter.next_inspection() {
         let instruction = instruction?;
 
-        // Check if this is a token program instruction
-        if *instruction.program_id == crate::SPL_TOKEN_ID
-            || *instruction.program_id == crate::SPL_TOKEN_2022_ID
-        {
-            // Check if this is a Transfer instruction (discriminator = 3)
-            if !instruction.data.is_empty() && instruction.data[0] == 3 {
-                // SPL Token Transfer instruction layout:
-                // - accounts[0]: source token account
-                // - accounts[1]: destination token account
-                // - accounts[2]: authority
-                if instruction.accounts.len() >= 2 {
-                    let source_pubkey = &instruction.accounts[0].pubkey;
+        let is_token_program = *instruction.program_id == crate::SPL_TOKEN_ID
+            || *instruction.program_id == crate::SPL_TOKEN_2022_ID;
 
-                    // Check if this transfer is from our source account
-                    if *source_pubkey == source_account.as_ref() {
-                        let destination_pubkey = instruction.accounts[1].pubkey;
-
-                        // Call the callback with the destination
-                        if !callback(destination_pubkey)? {
-                            return Ok(()); // Early exit if callback returns
-                                           // false
-                        }
-                    }
-                }
-            }
+        if !is_token_program || instruction.data.is_empty() {
+            continue;
         }
+
+        let (min_data_len, destination_index) = match instruction.data[0] {
+            TOKEN_TRANSFER_DISCRIMINATOR => (TOKEN_TRANSFER_DATA_LEN, 1),
+            TOKEN_TRANSFER_CHECKED_DISCRIMINATOR => (TOKEN_TRANSFER_CHECKED_DATA_LEN, 2),
+            _ => continue,
+        };
+
+        if instruction.data.len() < min_data_len || instruction.indexes.len() <= destination_index {
+            continue;
+        }
+
+        if all_accounts[instruction.indexes[0] as usize].key() != source_account_bytes {
+            continue;
+        }
+
+        let destination_pubkey =
+            all_accounts[instruction.indexes[destination_index] as usize].key();
+        let amount = u64::from_le_bytes([
+            instruction.data[1],
+            instruction.data[2],
+            instruction.data[3],
+            instruction.data[4],
+            instruction.data[5],
+            instruction.data[6],
+            instruction.data[7],
+            instruction.data[8],
+        ]);
+
+        callback(destination_pubkey, amount)?;
     }
 
     Ok(())
+}
+
+#[inline(always)]
+fn token_transfer<'a>(
+    instruction: &'a InstructionHolder,
+    source: &Pubkey,
+) -> Option<(&'a Pubkey, u64)> {
+    if *instruction.program_id != SPL_TOKEN_ID && *instruction.program_id != SPL_TOKEN_2022_ID {
+        return None;
+    }
+    let (min_data_len, destination_index) = match *instruction.data.first()? {
+        TOKEN_TRANSFER_DISCRIMINATOR => (TOKEN_TRANSFER_DATA_LEN, 1),
+        TOKEN_TRANSFER_CHECKED_DISCRIMINATOR => (TOKEN_TRANSFER_CHECKED_DATA_LEN, 2),
+        _ => return None,
+    };
+    if instruction.data.len() < min_data_len
+        || instruction.accounts.len() <= destination_index
+        || instruction.accounts[0].pubkey != source
+    {
+        return None;
+    }
+    let amount = u64::from_le_bytes(instruction.data[1..9].try_into().ok()?);
+    Some((instruction.accounts[destination_index].pubkey, amount))
+}
+
+#[cfg(test)]
+mod destination_transfer_tests {
+    include!("../../tests/unit/sign_v2_destination_transfers.rs");
+}
+
+#[cfg(test)]
+mod wsol_rent_tests {
+    include!("../../tests/unit/sign_v2_token_debits.rs");
+
+    use super::*;
+
+    fn native_data() -> [u8; TOKEN_ACCOUNT_BASE_DATA_LEN] {
+        let mut data = [0; TOKEN_ACCOUNT_BASE_DATA_LEN];
+        data[TOKEN_MINT_RANGE].copy_from_slice(&WSOL_MINT);
+        data[TOKEN_STATE_INDEX] = TOKEN_ACCOUNT_INITIALIZED_STATE;
+        data[109..113].copy_from_slice(&[1, 0, 0, 0]);
+        data[TOKEN_NATIVE_RESERVE_RANGE].copy_from_slice(&2_039_280u64.to_le_bytes());
+        data
+    }
+
+    #[test]
+    fn reserve_refresh_must_be_unchanged_or_current() {
+        for (before, after, required) in [
+            (2_039_280, 2_039_280, 1_855_569),
+            (2_039_280, 1_855_569, 1_855_569),
+            (1_855_569, 2_039_280, 2_039_280),
+        ] {
+            validate_wsol_reserve_change(before, after, required).unwrap();
+        }
+        for after in [0, 1_855_568, 1_855_570, u64::MAX] {
+            assert_eq!(
+                validate_wsol_reserve_change(2_039_280, after, 1_855_569),
+                Err(SwigError::AccountDataModifiedUnexpectedly.into()),
+            );
+        }
+    }
+
+    #[test]
+    fn native_identity_requires_exact_layout_owner_mint_state_and_option_tag() {
+        let data = native_data();
+        assert_eq!(read_wsol_reserve(&SPL_TOKEN_ID, &data).unwrap(), 2_039_280);
+        for owner in [SYSTEM_PROGRAM_ID, SPL_TOKEN_2022_ID] {
+            assert!(read_wsol_reserve(&owner, &data).is_err());
+        }
+        assert!(read_wsol_reserve(&SPL_TOKEN_ID, &data[..164]).is_err());
+        let mut extended = data.to_vec();
+        extended.push(0);
+        assert!(read_wsol_reserve(&SPL_TOKEN_ID, &extended).is_err());
+        for (offset, value) in [
+            (0, 255),
+            (108, 0),
+            (108, 2),
+            (109, 0),
+            (109, 2),
+            (110, 1),
+            (111, 1),
+            (112, 1),
+        ] {
+            let mut invalid = data;
+            invalid[offset] = value;
+            assert_eq!(
+                read_wsol_reserve(&SPL_TOKEN_ID, &invalid),
+                Err(SwigError::AccountDataModifiedUnexpectedly.into())
+            );
+        }
+    }
+
+    #[test]
+    fn accounted_native_balance_is_backed_and_reserve_neutral() {
+        let lamports = 1_002_039_280;
+        let before = wsol_accounted_balance(1_000_000_000, 2_039_280, lamports).unwrap();
+        let after = wsol_accounted_balance(1_000_183_711, 1_855_569, lamports).unwrap();
+        assert_eq!(before, after);
+        // Additional SOL can be present before SyncNative accounts for it.
+        assert_eq!(wsol_accounted_balance(10, 20, 40).unwrap(), 40);
+        assert!(wsol_accounted_balance(10, 20, 29).is_err());
+        assert!(wsol_accounted_balance(u64::MAX, 1, u64::MAX).is_err());
+    }
 }

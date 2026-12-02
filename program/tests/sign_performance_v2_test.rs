@@ -190,7 +190,11 @@ fn test_token_transfer_performance_comparison_v2() {
         "Account difference (swig - regular): {} accounts",
         account_difference
     );
-    assert!(swig_transfer_cu - regular_transfer_cu <= 3777);
+    // Merged wallet-PDA/isolation/authentication: 5,263 total minus 76 token CU.
+    // Measured at f90d4c5, CI run 40584412799, with the pinned SBPF v3 release.
+    // Authorization-lock guard: 5,267 total minus 76 token CU, measured at
+    // c0b621b, CI run 41861486794.
+    assert!(swig_transfer_cu - regular_transfer_cu <= 5191);
 }
 
 #[test_log::test]
@@ -229,7 +233,7 @@ fn test_sol_transfer_performance_comparison_v2() {
         .unwrap();
     let transfer_amount = 1_000_000;
 
-    let regular_transfer_ix = solana_sdk::system_instruction::transfer(
+    let regular_transfer_ix = solana_system_interface::instruction::transfer(
         &regular_sender.pubkey(),
         &recipient.pubkey(),
         transfer_amount,
@@ -258,7 +262,7 @@ fn test_sol_transfer_performance_comparison_v2() {
     println!("Regular SOL transfer accounts: {}", regular_tx_accounts);
 
     // Measure swig SOL transfer performance using SignV2
-    let swig_transfer_ix = solana_sdk::system_instruction::transfer(
+    let swig_transfer_ix = solana_system_interface::instruction::transfer(
         &swig_wallet_address,
         &recipient.pubkey(),
         transfer_amount,
@@ -310,5 +314,9 @@ fn test_sol_transfer_performance_comparison_v2() {
         account_difference
     );
 
-    assert!(swig_transfer_cu - regular_transfer_cu <= 3231);
+    // Merged wallet-PDA/isolation/authentication: 5,076 total minus 150 SOL CU.
+    // Measured at f90d4c5, CI run 40584412799, with the pinned SBPF v3 release.
+    // Authorization-lock guard: 5,080 total minus 150 SOL CU, measured at
+    // c0b621b, CI run 41861486794.
+    assert!(swig_transfer_cu - regular_transfer_cu <= 4930);
 }

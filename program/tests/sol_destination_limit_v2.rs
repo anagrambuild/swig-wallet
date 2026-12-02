@@ -10,7 +10,6 @@ use solana_sdk::{
     pubkey::Pubkey,
     signature::Keypair,
     signer::Signer,
-    system_instruction,
     transaction::{TransactionError, VersionedTransaction},
 };
 use swig::actions::sign_v2::SignV2Args;
@@ -22,7 +21,7 @@ use swig_state::{
     },
     authority::AuthorityType,
     swig::{swig_account_seeds, swig_wallet_address_seeds, SwigWithRoles},
-    SwigAuthenticateError,
+    IntoBytes, SwigAuthenticateError,
 };
 
 /// Test basic SOL destination limit functionality with SignV2
@@ -93,8 +92,11 @@ fn test_sol_destination_limit_basic_v2() {
         .unwrap()
         .lamports;
 
-    let inner_ix =
-        system_instruction::transfer(&swig_wallet_address, &recipient.pubkey(), transfer_amount);
+    let inner_ix = solana_system_interface::instruction::transfer(
+        &swig_wallet_address,
+        &recipient.pubkey(),
+        transfer_amount,
+    );
     let sol_transfer_ix = SignV2Instruction::new_ed25519(
         swig,
         swig_wallet_address,
@@ -141,6 +143,152 @@ fn test_sol_destination_limit_basic_v2() {
     assert_eq!(
         dest_limit.amount,
         destination_limit_amount - transfer_amount
+    );
+}
+
+/// Destination limits must validate every transfer in a single SignV2 payload.
+#[test_log::test]
+fn test_sol_destination_limit_rejects_second_unmatched_transfer_v2() {
+    let mut context = setup_test_context().unwrap();
+    let swig_authority = Keypair::new();
+    let allowed_recipient = Keypair::new();
+    let blocked_recipient = Keypair::new();
+
+    context
+        .svm
+        .airdrop(&allowed_recipient.pubkey(), 1_000_000_000)
+        .unwrap();
+    context
+        .svm
+        .airdrop(&blocked_recipient.pubkey(), 1_000_000_000)
+        .unwrap();
+    context
+        .svm
+        .airdrop(&swig_authority.pubkey(), 1_000_000_000)
+        .unwrap();
+
+    let id = rand::random::<[u8; 32]>();
+    let swig = Pubkey::find_program_address(&swig_account_seeds(&id), &program_id()).0;
+    let (swig_wallet_address, _) =
+        Pubkey::find_program_address(&swig_wallet_address_seeds(swig.as_ref()), &program_id());
+
+    create_swig_ed25519(&mut context, &swig_authority, id).unwrap();
+
+    let second_authority = Keypair::new();
+    context
+        .svm
+        .airdrop(&second_authority.pubkey(), 1_000_000_000)
+        .unwrap();
+
+    add_authority_with_ed25519_root(
+        &mut context,
+        &swig,
+        &swig_authority,
+        AuthorityConfig {
+            authority_type: AuthorityType::Ed25519,
+            authority: second_authority.pubkey().as_ref(),
+        },
+        vec![
+            ClientAction::ProgramAll(ProgramAll {}),
+            ClientAction::SolDestinationLimit(SolDestinationLimit {
+                destination: allowed_recipient.pubkey().to_bytes(),
+                amount: 1_000_000_000,
+            }),
+        ],
+    )
+    .unwrap();
+
+    context
+        .svm
+        .airdrop(&swig_wallet_address, 2_000_000_000)
+        .unwrap();
+
+    let allowed_transfer_amount = 100_000_000u64;
+    let blocked_transfer_amount = 500_000_000u64;
+    let allowed_transfer_ix = solana_system_interface::instruction::transfer(
+        &swig_wallet_address,
+        &allowed_recipient.pubkey(),
+        allowed_transfer_amount,
+    );
+    let blocked_transfer_ix = solana_system_interface::instruction::transfer(
+        &swig_wallet_address,
+        &blocked_recipient.pubkey(),
+        blocked_transfer_amount,
+    );
+
+    let initial_accounts = vec![
+        AccountMeta::new(swig, false),
+        AccountMeta::new(swig_wallet_address, false),
+        AccountMeta::new_readonly(second_authority.pubkey(), true),
+    ];
+    let (final_accounts, compact_ixs) = compact_instructions(
+        swig_wallet_address,
+        initial_accounts,
+        vec![allowed_transfer_ix, blocked_transfer_ix],
+    )
+    .unwrap();
+    let instruction_payload = compact_ixs.into_bytes().unwrap();
+    let sign_args = SignV2Args::new(1, instruction_payload.len() as u16);
+    let mut sign_ix_data = Vec::new();
+    sign_ix_data.extend_from_slice(sign_args.into_bytes().unwrap());
+    sign_ix_data.extend_from_slice(&instruction_payload);
+    sign_ix_data.push(2);
+
+    let sign_ix = Instruction {
+        program_id: swig::ID.into(),
+        accounts: final_accounts,
+        data: sign_ix_data,
+    };
+
+    let allowed_initial_balance = context
+        .svm
+        .get_balance(&allowed_recipient.pubkey())
+        .unwrap();
+    let blocked_initial_balance = context
+        .svm
+        .get_balance(&blocked_recipient.pubkey())
+        .unwrap();
+    let swig_initial_balance = context.svm.get_balance(&swig_wallet_address).unwrap();
+
+    let message = v0::Message::try_compile(
+        &second_authority.pubkey(),
+        &[sign_ix],
+        &[],
+        context.svm.latest_blockhash(),
+    )
+    .unwrap();
+    let tx =
+        VersionedTransaction::try_new(VersionedMessage::V0(message), &[&second_authority]).unwrap();
+
+    let result = context.svm.send_transaction(tx);
+
+    assert!(result.is_err());
+    assert_eq!(
+        result.unwrap_err().err,
+        TransactionError::InstructionError(
+            0,
+            InstructionError::Custom(
+                SwigAuthenticateError::PermissionDeniedMissingPermission as u32
+            ),
+        )
+    );
+    assert_eq!(
+        context
+            .svm
+            .get_balance(&allowed_recipient.pubkey())
+            .unwrap(),
+        allowed_initial_balance
+    );
+    assert_eq!(
+        context
+            .svm
+            .get_balance(&blocked_recipient.pubkey())
+            .unwrap(),
+        blocked_initial_balance
+    );
+    assert_eq!(
+        context.svm.get_balance(&swig_wallet_address).unwrap(),
+        swig_initial_balance
     );
 }
 
@@ -210,8 +358,11 @@ fn test_general_sol_limit_hit_before_destination_limit_v2() {
     // limit
     let transfer_amount = 500_000_000u64; // 0.5 SOL - exceeds general limit (0.3) but within destination limit (0.8)
 
-    let inner_ix =
-        system_instruction::transfer(&swig_wallet_address, &recipient.pubkey(), transfer_amount);
+    let inner_ix = solana_system_interface::instruction::transfer(
+        &swig_wallet_address,
+        &recipient.pubkey(),
+        transfer_amount,
+    );
     let sol_transfer_ix = SignV2Instruction::new_ed25519(
         swig,
         swig_wallet_address,
@@ -313,8 +464,11 @@ fn test_destination_limit_hit_before_general_sol_limit_v2() {
     // limit
     let transfer_amount = 500_000_000u64; // 0.5 SOL - exceeds destination limit (0.3) but within general limit (0.8)
 
-    let inner_ix =
-        system_instruction::transfer(&swig_wallet_address, &recipient.pubkey(), transfer_amount);
+    let inner_ix = solana_system_interface::instruction::transfer(
+        &swig_wallet_address,
+        &recipient.pubkey(),
+        transfer_amount,
+    );
     let sol_transfer_ix = SignV2Instruction::new_ed25519(
         swig,
         swig_wallet_address,
@@ -422,8 +576,11 @@ fn test_multiple_destination_limits_v2() {
     // Test transfer to recipient1 within limit
     let transfer_amount1 = 200_000_000u64; // 0.2 SOL - within recipient1's limit
 
-    let inner_ix1 =
-        system_instruction::transfer(&swig_wallet_address, &recipient1.pubkey(), transfer_amount1);
+    let inner_ix1 = solana_system_interface::instruction::transfer(
+        &swig_wallet_address,
+        &recipient1.pubkey(),
+        transfer_amount1,
+    );
     let sol_transfer_ix1 = SignV2Instruction::new_ed25519(
         swig,
         swig_wallet_address,
@@ -436,8 +593,11 @@ fn test_multiple_destination_limits_v2() {
     // Test transfer to recipient2 within limit (in the same transaction)
     let transfer_amount2 = 400_000_000u64; // 0.4 SOL - within recipient2's limit
 
-    let inner_ix2 =
-        system_instruction::transfer(&swig_wallet_address, &recipient2.pubkey(), transfer_amount2);
+    let inner_ix2 = solana_system_interface::instruction::transfer(
+        &swig_wallet_address,
+        &recipient2.pubkey(),
+        transfer_amount2,
+    );
     let sol_transfer_ix2 = SignV2Instruction::new_ed25519(
         swig,
         swig_wallet_address,
@@ -546,8 +706,11 @@ fn test_sol_destination_limit_exceeds_limit_v2() {
     // Try to transfer more than the limit
     let transfer_amount = 500_000_000u64; // 0.5 SOL - exceeds limit
 
-    let inner_ix =
-        system_instruction::transfer(&swig_wallet_address, &recipient.pubkey(), transfer_amount);
+    let inner_ix = solana_system_interface::instruction::transfer(
+        &swig_wallet_address,
+        &recipient.pubkey(),
+        transfer_amount,
+    );
     let sol_transfer_ix = SignV2Instruction::new_ed25519(
         swig,
         swig_wallet_address,
@@ -647,8 +810,11 @@ fn test_sol_destination_limit_with_general_limit_v2() {
     // Test transfer within both limits
     let transfer_amount = 400_000_000u64; // 0.4 SOL - within both limits
 
-    let inner_ix =
-        system_instruction::transfer(&swig_wallet_address, &recipient.pubkey(), transfer_amount);
+    let inner_ix = solana_system_interface::instruction::transfer(
+        &swig_wallet_address,
+        &recipient.pubkey(),
+        transfer_amount,
+    );
     let sol_transfer_ix = SignV2Instruction::new_ed25519(
         swig,
         swig_wallet_address,
@@ -714,12 +880,6 @@ fn test_sol_destination_limit_cpi_enforcement_v2() {
         .airdrop(&second_authority.pubkey(), 10_000_000_000)
         .unwrap();
 
-    let funding_account = Keypair::new();
-    context
-        .svm
-        .airdrop(&funding_account.pubkey(), 10 * LAMPORTS_PER_SOL)
-        .unwrap();
-
     println!(
         "adding authority {:?}",
         second_authority.pubkey().to_bytes()
@@ -740,7 +900,7 @@ fn test_sol_destination_limit_cpi_enforcement_v2() {
                 amount: LAMPORTS_PER_SOL,
             }),
             ClientAction::Program(Program {
-                program_id: solana_sdk::system_program::ID.to_bytes(),
+                program_id: solana_system_interface::program::ID.to_bytes(),
             }),
         ],
     )
@@ -753,16 +913,9 @@ fn test_sol_destination_limit_cpi_enforcement_v2() {
 
     let transfer_amount: u64 = 2 * LAMPORTS_PER_SOL; // 2 SOL (exceeds the 1 SOL limit)
 
-    // Instruction 1: Transfer funds TO the Swig wallet address
-    let fund_swig_ix = system_instruction::transfer(
-        &funding_account.pubkey(),
-        &swig_wallet_address,
-        transfer_amount,
-    );
-
-    // Instruction 2: Transfer funds FROM Swig wallet address to the authority's
-    // wallet
-    let withdraw_ix = system_instruction::transfer(
+    // Withdraw from the already-funded wallet. Personal SOL must not be deposited
+    // inside SignV2; funding belongs in a sibling instruction if needed.
+    let withdraw_ix = solana_system_interface::instruction::transfer(
         &swig_wallet_address,
         &second_authority.pubkey(),
         transfer_amount,
@@ -773,13 +926,12 @@ fn test_sol_destination_limit_cpi_enforcement_v2() {
         AccountMeta::new(swig_wallet_address, false),
         AccountMeta::new(context.default_payer.pubkey(), true),
         AccountMeta::new(second_authority.pubkey(), true),
-        AccountMeta::new(funding_account.pubkey(), true),
     ];
 
     let (final_accounts, compact_ixs) =
-        compact_instructions(swig, initial_accounts, vec![fund_swig_ix, withdraw_ix]);
+        compact_instructions(swig_wallet_address, initial_accounts, vec![withdraw_ix]).unwrap();
 
-    let instruction_payload = compact_ixs.into_bytes();
+    let instruction_payload = compact_ixs.into_bytes().unwrap();
 
     // Prepare the `sign_v2` instruction manually
     let sign_args = SignV2Args::new(1, instruction_payload.len() as u16); // Role ID 1 for limited_authority
@@ -807,7 +959,7 @@ fn test_sol_destination_limit_cpi_enforcement_v2() {
         initial_authority_balance / LAMPORTS_PER_SOL
     );
     println!(
-        "Testing {} SOL limit enforcement with funding+withdrawing {} SOL...",
+        "Testing {} SOL dest-limit enforcement withdrawing {} SOL...",
         LAMPORTS_PER_SOL / LAMPORTS_PER_SOL,
         transfer_amount / LAMPORTS_PER_SOL
     );
@@ -823,7 +975,7 @@ fn test_sol_destination_limit_cpi_enforcement_v2() {
 
     let test_tx = VersionedTransaction::try_new(
         VersionedMessage::V0(test_message),
-        &[&context.default_payer, &second_authority, &funding_account], // All required signers
+        &[&context.default_payer, &second_authority],
     )
     .unwrap();
 
@@ -871,4 +1023,152 @@ fn test_sol_destination_limit_cpi_enforcement_v2() {
     assert_eq!(final_swig_wallet_balance, initial_swig_wallet_balance);
 
     println!("✅ Balances verified: No funds were transferred due to spending limit enforcement");
+}
+
+fn setup_self_destination_limit() -> (Context, Keypair, Pubkey, Pubkey) {
+    let mut context = setup_test_context().unwrap();
+    let root = Keypair::new();
+    let authority = Keypair::new();
+    for key in [root.pubkey(), authority.pubkey()] {
+        context.svm.airdrop(&key, LAMPORTS_PER_SOL).unwrap();
+    }
+    let id = rand::random::<[u8; 32]>();
+    let swig = Pubkey::find_program_address(&swig_account_seeds(&id), &program_id()).0;
+    let wallet =
+        Pubkey::find_program_address(&swig_wallet_address_seeds(swig.as_ref()), &program_id()).0;
+    create_swig_ed25519(&mut context, &root, id).unwrap();
+    add_authority_with_ed25519_root(
+        &mut context,
+        &swig,
+        &root,
+        AuthorityConfig {
+            authority_type: AuthorityType::Ed25519,
+            authority: authority.pubkey().as_ref(),
+        },
+        vec![
+            ClientAction::ProgramAll(ProgramAll {}),
+            ClientAction::SolLimit(SolLimit {
+                amount: LAMPORTS_PER_SOL,
+            }),
+            ClientAction::SolDestinationLimit(SolDestinationLimit {
+                destination: wallet.to_bytes(),
+                amount: LAMPORTS_PER_SOL,
+            }),
+        ],
+    )
+    .unwrap();
+    context.svm.airdrop(&wallet, 2 * LAMPORTS_PER_SOL).unwrap();
+    (context, authority, swig, wallet)
+}
+
+fn assert_self_transfer_cannot_cover_account_creation(create_first: bool) {
+    let (mut context, authority, swig, wallet) = setup_self_destination_limit();
+    let created = Keypair::new();
+    let amount = 100_000_000;
+    let create = solana_system_interface::instruction::create_account(
+        &wallet,
+        &created.pubkey(),
+        amount,
+        0,
+        &solana_system_interface::program::ID,
+    );
+    let self_transfer = solana_system_interface::instruction::transfer(&wallet, &wallet, amount);
+    let inner = if create_first {
+        vec![create, self_transfer]
+    } else {
+        vec![self_transfer, create]
+    };
+    // Use the production batch compactor, preserving the new account's signer.
+    let (accounts, compact) = compact_instructions(
+        wallet,
+        vec![
+            AccountMeta::new(swig, false),
+            AccountMeta::new(wallet, false),
+            AccountMeta::new_readonly(authority.pubkey(), true),
+        ],
+        inner,
+    )
+    .unwrap();
+    let payload = compact.into_bytes().unwrap();
+    let args = SignV2Args::new(1, u16::try_from(payload.len()).unwrap());
+    let sign = Instruction {
+        program_id: program_id(),
+        accounts,
+        data: [args.into_bytes().unwrap(), &payload, &[2]].concat(),
+    };
+    let before_swig = context.svm.get_account(&swig).unwrap();
+    let before_wallet = context.svm.get_account(&wallet).unwrap();
+    let before_created = context.svm.get_account(&created.pubkey());
+    assert!(before_created.is_none());
+    let message = v0::Message::try_compile(
+        &authority.pubkey(),
+        &[sign],
+        &[],
+        context.svm.latest_blockhash(),
+    )
+    .unwrap();
+    let tx = VersionedTransaction::try_new(VersionedMessage::V0(message), &[&authority, &created])
+        .unwrap();
+    let error = context.svm.send_transaction(tx).unwrap_err();
+    assert_eq!(
+        error.err,
+        TransactionError::InstructionError(
+            0,
+            InstructionError::Custom(
+                SwigAuthenticateError::PermissionDeniedMissingPermission as u32
+            ),
+        )
+    );
+    assert_eq!(context.svm.get_account(&swig), Some(before_swig));
+    assert_eq!(context.svm.get_account(&wallet), Some(before_wallet));
+    assert_eq!(context.svm.get_account(&created.pubkey()), before_created);
+}
+
+#[test_log::test]
+fn test_self_destination_limit_rejects_create_then_self_transfer_v2() {
+    assert_self_transfer_cannot_cover_account_creation(true);
+}
+
+#[test_log::test]
+fn test_self_destination_limit_rejects_self_transfer_then_create_v2() {
+    assert_self_transfer_cannot_cover_account_creation(false);
+}
+
+#[test_log::test]
+fn test_self_destination_limit_only_consumes_destination_allowance_v2() {
+    let (mut context, authority, swig, wallet) = setup_self_destination_limit();
+    let amount = 100_000_000;
+    let before_wallet = context.svm.get_account(&wallet).unwrap();
+    let sign = SignV2Instruction::new_ed25519(
+        swig,
+        wallet,
+        authority.pubkey(),
+        solana_system_interface::instruction::transfer(&wallet, &wallet, amount),
+        1,
+    )
+    .unwrap();
+    let message = v0::Message::try_compile(
+        &authority.pubkey(),
+        &[sign],
+        &[],
+        context.svm.latest_blockhash(),
+    )
+    .unwrap();
+    let tx = VersionedTransaction::try_new(VersionedMessage::V0(message), &[&authority]).unwrap();
+    context.svm.send_transaction(tx).unwrap();
+    assert_eq!(context.svm.get_account(&wallet), Some(before_wallet));
+    let swig_account = context.svm.get_account(&swig).unwrap();
+    let state = SwigWithRoles::from_bytes(&swig_account.data).unwrap();
+    let role = state.get_role(1).unwrap().unwrap();
+    assert_eq!(
+        role.get_action::<SolLimit>(&[]).unwrap().unwrap().amount,
+        LAMPORTS_PER_SOL
+    );
+    assert_eq!(
+        role.get_action::<SolDestinationLimit>(&wallet.to_bytes())
+            .unwrap()
+            .unwrap()
+            .amount,
+        LAMPORTS_PER_SOL - amount
+    );
 }

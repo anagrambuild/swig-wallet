@@ -5,6 +5,7 @@
 //! authentication methods like Ed25519 and Secp256k1, with both standard and
 //! session-based variants.
 
+pub mod counter;
 pub mod ed25519;
 pub mod programexec;
 pub mod secp256k1;
@@ -114,7 +115,7 @@ pub trait AuthorityInfo {
 }
 
 /// Represents different types of authorities supported by the system.
-#[derive(Debug, PartialEq)]
+#[derive(Debug, PartialEq, Copy, Clone)]
 #[repr(u16)]
 pub enum AuthorityType {
     /// No authority (invalid state)

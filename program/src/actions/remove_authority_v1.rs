@@ -6,14 +6,15 @@ use pinocchio::{
     account_info::AccountInfo,
     msg,
     program_error::ProgramError,
-    sysvars::{clock::Clock, rent::Rent, Sysvar},
+    sysvars::{rent::Rent, Sysvar},
     ProgramResult,
 };
 use swig_assertions::{check_bytes_match, check_self_owned};
 use swig_state::{
     action::{all::All, manage_authority::ManageAuthority},
     swig::{Swig, SwigBuilder},
-    Discriminator, IntoBytes, SwigAuthenticateError, Transmutable,
+    tail::{active_sub_account_count, authorization_locks, rent_claimer, SavedTail},
+    Discriminator, IntoBytes, SwigAuthenticateError, Transmutable, TransmutableMut,
 };
 
 use crate::{
@@ -22,6 +23,7 @@ use crate::{
         accounts::{Context, RemoveAuthorityV1Accounts},
         SwigInstruction,
     },
+    util::ensure_admin_remains,
 };
 
 /// Struct representing the complete remove authority instruction data.
@@ -121,6 +123,9 @@ impl<'a> RemoveAuthorityV1<'a> {
 /// - Cannot remove root authority (ID 0)
 /// - Authority can remove itself without ManageAuthority permission
 /// - Only roles with All or ManageAuthority can remove other authorities
+/// - A role holding an active authorization lock cannot be removed; once all
+///   its locks are inactive (expired or captured to zero), removing it also
+///   prunes its lock records and refunds their rent with the role's
 ///
 /// # Arguments
 /// * `ctx` - The account context for authority removal
@@ -153,40 +158,33 @@ pub fn remove_authority_v1(
         return Err(SwigAuthenticateError::PermissionDeniedCannotRemoveRootAuthority.into());
     }
     let swig_account_data = unsafe { ctx.accounts.swig.borrow_mut_data_unchecked() };
+    let data_len = swig_account_data.len();
+    let swig_lamports = unsafe { *ctx.accounts.swig.borrow_lamports_unchecked() };
     // All validation and processing as a closure to avoid borrowing
     // swig_account_data for too long
-    {
+    let (saved_tail, pruned_tail_bytes, removed, refund_destination) = {
         if swig_account_data[0] != Discriminator::SwigConfigAccount as u8 {
             return Err(SwigError::InvalidSwigAccountDiscriminator.into());
         }
-        let (_swig_header, swig_roles) =
-            unsafe { swig_account_data.split_at_mut_unchecked(Swig::LEN) };
-        {
-            let acting_role =
-                Swig::get_mut_role(remove_authority_v1.args.acting_role_id, swig_roles)?;
+        let parts = Swig::split_parts_mut(swig_account_data)?;
+        // Validates the tail; the lock checks below read it unvalidated.
+        let mut saved_tail = SavedTail::take(parts.tail)?;
+        let swig = parts.state;
+        let swig_roles = parts.roles;
+        let slot = {
+            let acting_role = swig_state::authority::counter::authenticate_role(
+                swig_roles,
+                remove_authority_v1.args.acting_role_id,
+                all_accounts,
+                remove_authority_v1.authority_payload,
+                remove_authority_v1.data_payload,
+                false,
+            )?;
             if acting_role.is_none() {
                 return Err(SwigError::InvalidAuthorityNotFoundByRoleId.into());
             }
-            let acting_role = acting_role.unwrap();
+            let (acting_role, slot) = acting_role.unwrap();
 
-            // Authenticate the caller
-            let clock = Clock::get()?;
-            let slot = clock.slot;
-            if acting_role.authority.session_based() {
-                acting_role.authority.authenticate_session(
-                    all_accounts,
-                    remove_authority_v1.authority_payload,
-                    remove_authority_v1.data_payload,
-                    slot,
-                )?;
-            } else {
-                acting_role.authority.authenticate(
-                    all_accounts,
-                    remove_authority_v1.authority_payload,
-                    remove_authority_v1.data_payload,
-                    slot,
-                )?;
-            }
             let all = acting_role.get_action::<All>(&[])?;
             let manage_authority = acting_role.get_action::<ManageAuthority>(&[])?;
             let not_self = remove_authority_v1.args.acting_role_id
@@ -196,35 +194,85 @@ pub fn remove_authority_v1(
             if no_permission && not_self {
                 return Err(SwigAuthenticateError::PermissionDeniedToManageAuthority.into());
             }
-        }
+            slot
+        };
+
+        let refund_destination = crate::util::rent::refund_destination(
+            rent_claimer::read_strict(parts.tail)?,
+            ctx.accounts.swig,
+            crate::util::rent::WalletAddress::Derive,
+            ctx.accounts.payer,
+            all_accounts,
+        )?;
 
         // Get the role to remove
-        let role_to_remove =
-            Swig::get_mut_role(remove_authority_v1.args.authority_to_remove_id, swig_roles)?;
-
-        if role_to_remove.is_none() {
-            return Err(SwigError::InvalidAuthorityNotFoundByRoleId.into());
+        {
+            let role_to_remove =
+                Swig::get_mut_role(remove_authority_v1.args.authority_to_remove_id, swig_roles)?;
+            let Some(role_to_remove) = role_to_remove else {
+                return Err(SwigError::InvalidAuthorityNotFoundByRoleId.into());
+            };
+            if active_sub_account_count::has_active_v1(role_to_remove.actions)? {
+                return Err(SwigError::ActiveV1SubAccountMustBeClosed.into());
+            }
         }
-    }
-
-    // Calculate the new size and remove the role
-    let data_len = swig_account_data.len();
-    let swig_lamports = unsafe { *ctx.accounts.swig.borrow_lamports_unchecked() };
-    let mut swig_builder = SwigBuilder::new_from_bytes(swig_account_data)?;
-    // Remove the role
-    let removed = swig_builder.remove_role(remove_authority_v1.args.authority_to_remove_id)?;
+        // Every active lock must keep a creator able to release it. Once all
+        // of the role's locks are inactive (expired or captured to zero),
+        // prune them with the role so no record outlives its creator; their
+        // rent is refunded with the role's.
+        let (has_locks, has_active_locks) = authorization_locks::role_lock_state(
+            parts.tail,
+            remove_authority_v1.args.authority_to_remove_id,
+            slot,
+        )?;
+        if has_active_locks {
+            return Err(SwigError::AuthorizationLockActive.into());
+        }
+        let pruned_tail_bytes = if has_locks {
+            saved_tail.prune_role_locks(remove_authority_v1.args.authority_to_remove_id)?
+        } else {
+            0
+        };
+        let mut swig_builder = SwigBuilder {
+            role_buffer: swig_roles,
+            swig,
+        };
+        // Remove the role.
+        let removed = swig_builder.remove_role(remove_authority_v1.args.authority_to_remove_id)?;
+        // Validate the actual post-removal state before rent is reclaimed.
+        let remaining_roles = swig_builder
+            .role_buffer
+            .get(..removed.0)
+            .ok_or(ProgramError::InvalidAccountData)?;
+        ensure_admin_remains(remaining_roles, swig_builder.swig.roles)?;
+        (saved_tail, pruned_tail_bytes, removed, refund_destination)
+    };
     // realloc the account
 
-    let new_size = data_len - removed.1;
+    // The roles region shrank by `removed.1`, and pruning the role's inactive
+    // locks may have shrunk the tail as well.
+    let new_size = data_len
+        .checked_sub(removed.1)
+        .and_then(|size| size.checked_sub(pruned_tail_bytes))
+        .ok_or(ProgramError::InvalidAccountData)?;
     let rent = Rent::get()?;
-    let old_rent_lamports = rent.minimum_balance(data_len);
-    let new_rent_lamports = rent.minimum_balance(new_size);
-    let diff = old_rent_lamports - new_rent_lamports;
+    let old_rent_lamports = crate::util::rent::minimum_balance(&rent, data_len);
+    let new_rent_lamports = crate::util::rent::minimum_balance(&rent, new_size);
+    let diff = old_rent_lamports
+        .saturating_sub(new_rent_lamports)
+        .min(swig_lamports.saturating_sub(new_rent_lamports));
     unsafe {
         *ctx.accounts.swig.borrow_mut_lamports_unchecked() = swig_lamports - diff;
-        *ctx.accounts.payer.borrow_mut_lamports_unchecked() = ctx.accounts.payer.lamports() + diff;
+        *refund_destination.borrow_mut_lamports_unchecked() = refund_destination
+            .lamports()
+            .checked_add(diff)
+            .ok_or(ProgramError::ArithmeticOverflow)?;
     };
     ctx.accounts.swig.realloc(new_size, false)?;
+    let swig_account_data = unsafe { ctx.accounts.swig.borrow_mut_data_unchecked() };
+    let roles_end = Swig::roles_end_offset(swig_account_data)?;
+    swig_account_data[roles_end..].fill(0);
+    saved_tail.restore_at(swig_account_data, roles_end)?;
 
     Ok(())
 }

@@ -6,16 +6,20 @@ use pinocchio::{
     account_info::AccountInfo,
     msg,
     program_error::ProgramError,
-    sysvars::{clock::Clock, rent::Rent, Sysvar},
+    sysvars::{rent::Rent, Sysvar},
     ProgramResult,
 };
 use pinocchio_system::instructions::Transfer;
 use swig_assertions::{check_bytes_match, check_self_owned};
 use swig_state::{
-    action::{all::All, manage_authority::ManageAuthority, Action},
+    action::{
+        all::All, manage_authority::ManageAuthority,
+        manage_authorization_locks::ManageAuthorizationLocks, Action, ActionLoader,
+    },
     authority::{authority_type_to_length, AuthorityType},
     role::Position,
-    swig::{Swig, SwigBuilder},
+    swig::Swig,
+    tail::{active_sub_account_count, authorization_locks, rent_claimer, SavedTail},
     Discriminator, IntoBytes, SwigAuthenticateError, SwigStateError, Transmutable, TransmutableMut,
 };
 
@@ -25,6 +29,7 @@ use crate::{
         accounts::{Context, UpdateAuthorityV1Accounts},
         SwigInstruction,
     },
+    util::{ensure_admin_remains, reject_root_recovery_grants, requested_lock_duration},
 };
 
 /// Calculates the actual number of actions in the provided actions data.
@@ -44,7 +49,7 @@ fn calculate_num_actions(actions_data: &[u8]) -> Result<u8, ProgramError> {
 
     while cursor < actions_data.len() {
         if cursor + Action::LEN > actions_data.len() {
-            break;
+            return Err(ProgramError::InvalidInstructionData);
         }
 
         let action_header =
@@ -56,13 +61,15 @@ fn calculate_num_actions(actions_data: &[u8]) -> Result<u8, ProgramError> {
             return Err(SwigStateError::InvalidAuthorityMustHaveAtLeastOneAction.into());
         }
 
-        cursor += action_len;
-        count += 1;
-
-        // Prevent overflow
-        if count == u8::MAX {
+        let action_data = &actions_data[cursor..cursor + action_len];
+        if !ActionLoader::validate_layout(action_header.permission()?, action_data)? {
             return Err(ProgramError::InvalidInstructionData);
         }
+
+        cursor += action_len;
+        count = count
+            .checked_add(1)
+            .ok_or(ProgramError::InvalidInstructionData)?;
     }
 
     if count == 0 {
@@ -184,13 +191,21 @@ impl<'a> UpdateAuthorityV1<'a> {
 
         let (inst, rest) = data.split_at(UpdateAuthorityV1Args::LEN);
         let args = unsafe { UpdateAuthorityV1Args::load_unchecked(inst)? };
-        let (actions_payload, authority_payload) = rest.split_at(args.actions_data_len as usize);
+        let actions_data_len = args.actions_data_len as usize;
+        let data_payload_len = UpdateAuthorityV1Args::LEN
+            .checked_add(actions_data_len)
+            .ok_or(SwigError::InvalidSwigUpdateAuthorityInstructionDataTooShort)?;
+        if actions_data_len > rest.len() {
+            return Err(SwigError::InvalidSwigUpdateAuthorityInstructionDataTooShort.into());
+        }
+
+        let (actions_payload, authority_payload) = rest.split_at(actions_data_len);
 
         Ok(Self {
             args,
             operation_data: actions_payload,
             authority_payload,
-            data_payload: &data[..UpdateAuthorityV1Args::LEN + args.actions_data_len as usize],
+            data_payload: &data[..data_payload_len],
         })
     }
 
@@ -272,21 +287,27 @@ impl<'a> UpdateAuthorityV1<'a> {
 /// Performs a replace-all operation on an authority's actions.
 fn perform_replace_all_operation(
     swig_roles: &mut [u8],
-    swig_data_len: usize,
+    current_roles_len: usize,
     authority_offset: usize,
     actions_offset: usize,
     current_actions_size: usize,
     new_actions: &[u8],
     authority_to_update_id: u32,
+    sub_account_counter: u32,
 ) -> Result<i64, ProgramError> {
+    // Validate V2 sub-account actions on the resulting role.
+    // ReplaceAll receives the role's full new action list, and AddActions routes
+    // through here after concatenating existing + new actions, so both mutation
+    // paths are covered by this single check.
+    ActionLoader::validate_v2_actions(new_actions, sub_account_counter)?;
+
     let new_actions_size = new_actions.len();
     let size_diff = new_actions_size as i64 - current_actions_size as i64;
 
     if size_diff != 0 {
         // Need to shift data if size changed
         let role_end = actions_offset + current_actions_size;
-        let original_data_len = (swig_data_len as i64 - Swig::LEN as i64) as usize;
-        let remaining_data_len = original_data_len - role_end;
+        let remaining_data_len = current_roles_len - role_end;
 
         if size_diff > 0 {
             // Growing: shift data to the right
@@ -308,8 +329,9 @@ fn perform_replace_all_operation(
 
         // Update boundaries of all roles after this one
         let mut cursor = 0;
-        while cursor < (swig_roles.len() + size_diff as usize) {
-            if cursor + Position::LEN > swig_roles.len() {
+        let new_roles_len = (current_roles_len as i64 + size_diff) as usize;
+        while cursor < new_roles_len {
+            if cursor + Position::LEN > new_roles_len {
                 break;
             }
             let position = unsafe {
@@ -338,7 +360,8 @@ fn perform_replace_all_operation(
         position.num_actions = calculate_num_actions(new_actions)? as u16;
     }
 
-    if actions_offset + new_actions_size > swig_roles.len() {
+    let final_roles_len = (current_roles_len as i64 + size_diff) as usize;
+    if actions_offset + new_actions_size > final_roles_len {
         return Err(SwigError::StateError.into());
     }
 
@@ -348,7 +371,7 @@ fn perform_replace_all_operation(
 
     while action_cursor < new_actions.len() {
         if action_cursor + Action::LEN > new_actions.len() {
-            break;
+            return Err(ProgramError::InvalidInstructionData);
         }
 
         let action_header = unsafe {
@@ -359,6 +382,13 @@ fn perform_replace_all_operation(
 
         if action_cursor + total_action_size > new_actions.len() {
             return Err(SwigStateError::InvalidAuthorityMustHaveAtLeastOneAction.into());
+        }
+
+        let permission = action_header.permission()?;
+        let action_data =
+            &new_actions[action_cursor + Action::LEN..action_cursor + total_action_size];
+        if !ActionLoader::validate_layout(permission, action_data)? {
+            return Err(ProgramError::InvalidInstructionData);
         }
 
         // Copy action header and update boundary
@@ -382,13 +412,21 @@ fn perform_replace_all_operation(
 /// Performs an add-actions operation on an authority.
 fn perform_add_actions_operation(
     swig_roles: &mut [u8],
-    swig_data_len: usize,
+    current_roles_len: usize,
     authority_offset: usize,
     actions_offset: usize,
     current_actions_size: usize,
     new_actions: &[u8],
     authority_to_update_id: u32,
+    sub_account_counter: u32,
 ) -> Result<i64, ProgramError> {
+    // Only the appended actions may not duplicate a keyed spend limit; roles
+    // created before that rule keep any duplicates they already hold.
+    ActionLoader::validate_added_limit_duplicates(
+        &swig_roles[actions_offset..actions_offset + current_actions_size],
+        new_actions,
+    )?;
+
     // For add operation, we need to append new actions to existing ones
     let mut combined_actions = Vec::new();
 
@@ -402,24 +440,163 @@ fn perform_add_actions_operation(
     // Use replace_all logic with combined actions
     perform_replace_all_operation(
         swig_roles,
-        swig_data_len,
+        current_roles_len,
         authority_offset,
         actions_offset,
         current_actions_size,
         &combined_actions,
         authority_to_update_id,
+        sub_account_counter,
     )
+}
+
+/// Locates a role by id within the roles buffer, returning
+/// `(current_actions_size, authority_offset, actions_offset)`.
+fn find_role_action_offsets(
+    swig_roles: &[u8],
+    roles: u16,
+    roles_len: usize,
+    role_id: u32,
+) -> Result<(usize, usize, usize), ProgramError> {
+    let mut cursor = 0usize;
+    for _ in 0..roles {
+        if cursor + Position::LEN > roles_len {
+            return Err(ProgramError::InvalidAccountData);
+        }
+        let position =
+            unsafe { Position::load_unchecked(&swig_roles[cursor..cursor + Position::LEN])? };
+        let boundary = position.boundary() as usize;
+        if boundary < cursor + Position::LEN || boundary > roles_len {
+            return Err(ProgramError::InvalidAccountData);
+        }
+        if position.id() == role_id {
+            let actions_offset = cursor + Position::LEN + position.authority_length() as usize;
+            let current_actions_size = boundary - actions_offset;
+            return Ok((current_actions_size, cursor, actions_offset));
+        }
+        cursor = boundary;
+    }
+    Err(SwigError::InvalidAuthorityNotFoundByRoleId.into())
+}
+
+/// Appends `new_actions` (`[header][data]` entries) to the role identified by
+/// `role_id`, growing the Swig account and preserving the rent-claimer tail.
+///
+/// This is the shared, tail-preserving realloc + append used both by
+/// UpdateAuthorityV1's AddActions path and by CreateSubAccountV2's auto-grant of
+/// the creator's `SubAccountV2All` action. Callers must have already
+/// authenticated and authorized the mutation; this function performs no
+/// permission checks.
+pub(crate) fn append_actions_to_role(
+    swig_account: &AccountInfo,
+    payer: &AccountInfo,
+    role_id: u32,
+    new_actions: &[u8],
+) -> Result<(), ProgramError> {
+    let mut account_len: usize;
+    let (
+        saved_tail,
+        current_roles_len,
+        current_actions_size,
+        authority_offset,
+        actions_offset,
+        sub_account_counter,
+    ) = {
+        let swig_account_data = unsafe { swig_account.borrow_mut_data_unchecked() };
+        account_len = swig_account_data.len();
+        if swig_account_data[0] != Discriminator::SwigConfigAccount as u8 {
+            return Err(SwigError::InvalidSwigAccountDiscriminator.into());
+        }
+        crate::require_swig_v2(swig_account_data)?;
+        let parts = Swig::split_parts_mut(swig_account_data)?;
+        let saved_tail = SavedTail::take(parts.tail)?;
+        let swig = parts.state;
+        let swig_roles = parts.roles;
+        let roles_len = swig_roles.len();
+        let (current_actions_size, authority_offset, actions_offset) =
+            find_role_action_offsets(swig_roles, swig.roles, roles_len, role_id)?;
+        (
+            saved_tail,
+            roles_len,
+            current_actions_size,
+            authority_offset,
+            actions_offset,
+            swig.sub_account_counter,
+        )
+    };
+
+    let size_diff = new_actions.len() as i64;
+
+    if size_diff > 0 {
+        let new_size = (account_len as i64 + size_diff) as usize;
+        // Align role storage only; padding the typed tail makes it invalid.
+        let roles_size = new_size
+            .checked_sub(saved_tail.len())
+            .ok_or(ProgramError::InvalidAccountData)?;
+        let aligned_size =
+            core::alloc::Layout::from_size_align(roles_size, core::mem::size_of::<u64>())
+                .map_err(|_| SwigError::InvalidAlignment)?
+                .pad_to_align()
+                .size()
+                .checked_add(saved_tail.len())
+                .ok_or(ProgramError::InvalidAccountData)?;
+
+        let previous_len = account_len;
+        swig_account.realloc(aligned_size, false)?;
+        account_len = aligned_size;
+
+        let current_lamports = unsafe { *swig_account.borrow_lamports_unchecked() };
+        let additional_cost = crate::util::rent::growth_cost(
+            &Rent::get()?,
+            current_lamports,
+            previous_len,
+            aligned_size,
+        );
+        if additional_cost > 0 {
+            Transfer {
+                from: payer,
+                to: swig_account,
+                lamports: additional_cost,
+            }
+            .invoke()?;
+        }
+    }
+    let _ = account_len;
+
+    // Re-borrow after realloc, restore the tail, and re-split the roles region.
+    let swig_account_data = unsafe { swig_account.borrow_mut_data_unchecked() };
+    saved_tail.restore(swig_account_data)?;
+    let (_, swig_roles_and_tail) = unsafe { swig_account_data.split_at_mut_unchecked(Swig::LEN) };
+    let roles_capacity_len = swig_roles_and_tail
+        .len()
+        .checked_sub(saved_tail.len())
+        .ok_or(ProgramError::InvalidAccountData)?;
+    let (swig_roles, _) = unsafe { swig_roles_and_tail.split_at_mut_unchecked(roles_capacity_len) };
+
+    perform_add_actions_operation(
+        swig_roles,
+        current_roles_len,
+        authority_offset,
+        actions_offset,
+        current_actions_size,
+        new_actions,
+        role_id,
+        sub_account_counter,
+    )?;
+
+    Ok(())
 }
 
 /// Performs a remove-actions-by-type operation on an authority.
 fn perform_remove_by_type_operation(
     swig_roles: &mut [u8],
-    swig_data_len: usize,
+    current_roles_len: usize,
     authority_offset: usize,
     actions_offset: usize,
     current_actions_size: usize,
     remove_types: &[u8],
     authority_to_update_id: u32,
+    sub_account_counter: u32,
 ) -> Result<i64, ProgramError> {
     let mut filtered_actions = Vec::new();
     let mut cursor = 0;
@@ -428,7 +605,7 @@ fn perform_remove_by_type_operation(
     // Parse existing actions and filter out the ones to remove
     while cursor < current_actions.len() {
         if cursor + Action::LEN > current_actions.len() {
-            break;
+            return Err(ProgramError::InvalidInstructionData);
         }
 
         let action_header =
@@ -460,24 +637,26 @@ fn perform_remove_by_type_operation(
     // Use replace_all logic with filtered actions
     perform_replace_all_operation(
         swig_roles,
-        swig_data_len,
+        current_roles_len,
         authority_offset,
         actions_offset,
         current_actions_size,
         &filtered_actions,
         authority_to_update_id,
+        sub_account_counter,
     )
 }
 
 /// Performs a remove-actions-by-index operation on an authority.
 fn perform_remove_by_index_operation(
     swig_roles: &mut [u8],
-    swig_data_len: usize,
+    current_roles_len: usize,
     authority_offset: usize,
     actions_offset: usize,
     current_actions_size: usize,
     remove_indices: &[u16],
     authority_to_update_id: u32,
+    sub_account_counter: u32,
 ) -> Result<i64, ProgramError> {
     let mut filtered_actions = Vec::new();
     let mut cursor = 0;
@@ -487,7 +666,7 @@ fn perform_remove_by_index_operation(
     // Parse existing actions and filter out the ones to remove
     while cursor < current_actions.len() {
         if cursor + Action::LEN > current_actions.len() {
-            break;
+            return Err(ProgramError::InvalidInstructionData);
         }
 
         let action_header =
@@ -518,12 +697,13 @@ fn perform_remove_by_index_operation(
     // Use replace_all logic with filtered actions
     perform_replace_all_operation(
         swig_roles,
-        swig_data_len,
+        current_roles_len,
         authority_offset,
         actions_offset,
         current_actions_size,
         &filtered_actions,
         authority_to_update_id,
+        sub_account_counter,
     )
 }
 
@@ -561,118 +741,239 @@ pub fn update_authority_v1(
         ProgramError::InvalidInstructionData
     })?;
 
-    let swig_account_data = unsafe { ctx.accounts.swig.borrow_mut_data_unchecked() };
-    let swig_data_len = swig_account_data.len();
-
-    if swig_account_data[0] != Discriminator::SwigConfigAccount as u8 {
-        return Err(SwigError::InvalidSwigAccountDiscriminator.into());
-    }
-
-    let (swig_header, swig_roles) = unsafe { swig_account_data.split_at_mut_unchecked(Swig::LEN) };
-    let swig = unsafe { Swig::load_mut_unchecked(swig_header)? };
-
-    // Get and validate acting role
-    let acting_role = Swig::get_mut_role(update_authority_v1.args.acting_role_id, swig_roles)?;
-    if acting_role.is_none() {
-        return Err(SwigError::InvalidAuthorityNotFoundByRoleId.into());
-    }
-    let acting_role = acting_role.unwrap();
-
-    // Authenticate the caller
-    let clock = Clock::get()?;
-    let slot = clock.slot;
-
-    if acting_role.authority.session_based() {
-        acting_role.authority.authenticate_session(
-            all_accounts,
-            update_authority_v1.authority_payload,
-            update_authority_v1.data_payload,
-            slot,
-        )?;
-    } else {
-        acting_role.authority.authenticate(
-            all_accounts,
-            update_authority_v1.authority_payload,
-            update_authority_v1.data_payload,
-            slot,
-        )?;
-    }
-
-    // Check permissions - same as add/remove authority
-    let all = acting_role.get_action::<All>(&[])?;
-    let manage_authority = acting_role.get_action::<ManageAuthority>(&[])?;
-
-    if all.is_none() && manage_authority.is_none() {
-        return Err(SwigAuthenticateError::PermissionDeniedToManageAuthority.into());
-    }
-
-    // Verify the authority to update exists and calculate size difference
-    let (current_actions_size, authority_offset, actions_offset) = {
-        let mut cursor = 0;
-        let mut found = false;
-        let mut auth_offset = 0;
-        let mut act_offset = 0;
-        let mut current_size = 0;
-
-        for _i in 0..swig.roles {
-            let position =
-                unsafe { Position::load_unchecked(&swig_roles[cursor..cursor + Position::LEN])? };
-
-            if position.id() == update_authority_v1.args.authority_to_update_id {
-                found = true;
-                auth_offset = cursor;
-                act_offset = cursor + Position::LEN + position.authority_length() as usize;
-                current_size = position.boundary() as usize - act_offset;
-                break;
-            }
-            cursor = position.boundary() as usize;
+    let operation = update_authority_v1.get_operation()?;
+    let mut account_len: usize;
+    let (
+        saved_tail,
+        refund_destination,
+        role_count,
+        current_roles_len,
+        current_actions_size,
+        authority_offset,
+        actions_offset,
+        prealloc_size_diff,
+        sub_account_counter,
+    ) = {
+        let swig_account_data = unsafe { ctx.accounts.swig.borrow_mut_data_unchecked() };
+        account_len = swig_account_data.len();
+        crate::require_swig_v2(swig_account_data)?;
+        if swig_account_data[0] != Discriminator::SwigConfigAccount as u8 {
+            return Err(SwigError::InvalidSwigAccountDiscriminator.into());
         }
 
-        if !found {
+        let parts = Swig::split_parts_mut(swig_account_data)?;
+        let saved_tail = SavedTail::take(parts.tail)?;
+        let swig = parts.state;
+        let swig_roles = parts.roles;
+        let roles_len = swig_roles.len();
+
+        // Get and validate acting role.
+
+        let acting_role = swig_state::authority::counter::authenticate_role(
+            swig_roles,
+            update_authority_v1.args.acting_role_id,
+            all_accounts,
+            update_authority_v1.authority_payload,
+            update_authority_v1.data_payload,
+            false,
+        )?;
+        if acting_role.is_none() {
             return Err(SwigError::InvalidAuthorityNotFoundByRoleId.into());
         }
+        let (acting_role, slot) = acting_role.unwrap();
 
-        (current_size, auth_offset, act_offset)
-    };
+        // Check permissions - same as add/remove authority.
+        let all = acting_role.get_action::<All>(&[])?;
+        let manage_authority = acting_role.get_action::<ManageAuthority>(&[])?;
+        if all.is_none() && manage_authority.is_none() {
+            return Err(SwigAuthenticateError::PermissionDeniedToManageAuthority.into());
+        }
 
-    // Calculate size difference first
-    let operation = update_authority_v1.get_operation()?;
-    let size_diff = match operation {
-        AuthorityUpdateOperation::ReplaceAll => {
-            let new_actions = update_authority_v1.get_actions_data()?;
-            new_actions.len() as i64 - current_actions_size as i64
-        },
-        AuthorityUpdateOperation::AddActions => {
-            let new_actions = update_authority_v1.get_actions_data()?;
-            new_actions.len() as i64 // Adding to existing, so just the new size
-        },
-        AuthorityUpdateOperation::RemoveActionsByType => {
-            // For remove operations, we need to calculate how much will be removed
-            // This is complex, so for now we'll calculate it in the operation function
-            0 // Will be calculated in the operation
-        },
-        AuthorityUpdateOperation::RemoveActionsByIndex => {
-            // For remove operations, we need to calculate how much will be removed
-            // This is complex, so for now we'll calculate it in the operation function
-            0 // Will be calculated in the operation
-        },
+        // Delegated management does not include changing the root's permissions.
+        if update_authority_v1.args.authority_to_update_id == 0
+            && update_authority_v1.args.acting_role_id != 0
+        {
+            return Err(SwigAuthenticateError::PermissionDeniedCannotUpdateRootAuthority.into());
+        }
+
+        // A role may not set or change its own lock duration bound, so a lock
+        // holder cannot extend how long it may pin funds and itself. The root
+        // is exempt because no other role may manage it. Dropping the action
+        // is always allowed.
+        if update_authority_v1.args.authority_to_update_id
+            == update_authority_v1.args.acting_role_id
+            && update_authority_v1.args.acting_role_id != 0
+            && matches!(
+                operation,
+                AuthorityUpdateOperation::ReplaceAll | AuthorityUpdateOperation::AddActions
+            )
+        {
+            if let Some(requested) =
+                requested_lock_duration(update_authority_v1.get_actions_data()?)?
+            {
+                let current = acting_role
+                    .get_action::<ManageAuthorizationLocks>(&[])?
+                    .map(|manage| manage.max_duration_slots);
+                if current != Some(requested) {
+                    return Err(SwigError::AuthorizationLockDurationSelfUpdate.into());
+                }
+            }
+        }
+
+        // A role holding an active authorization lock must keep the permissions
+        // and signer it needs to capture the reservation. Stripping only its
+        // ManageAuthorizationLocks action is allowed, so a delegate cannot make
+        // itself irrevocable by continually renewing locks; existing locks
+        // still run to expiry and the creator can still release them.
+        let revokes_only_lock_permission =
+            matches!(operation, AuthorityUpdateOperation::RemoveActionsByType)
+                && update_authority_v1.get_remove_types()?
+                    == [swig_state::action::Permission::ManageAuthorizationLocks as u8];
+        if update_authority_v1.args.authority_to_update_id
+            != update_authority_v1.args.acting_role_id
+            && !revokes_only_lock_permission
+            // `SavedTail::take` above validated the tail.
+            && authorization_locks::role_lock_state(
+                parts.tail,
+                update_authority_v1.args.authority_to_update_id,
+                slot,
+            )?
+            .1
+        {
+            return Err(SwigError::AuthorizationLockActive.into());
+        }
+
+        // Verify the authority to update exists and calculate offsets.
+        let (current_actions_size, authority_offset, actions_offset) = {
+            let mut cursor = 0usize;
+            let mut found = false;
+            let mut auth_offset = 0usize;
+            let mut act_offset = 0usize;
+            let mut current_size = 0usize;
+
+            for _ in 0..swig.roles {
+                if cursor + Position::LEN > roles_len {
+                    return Err(ProgramError::InvalidAccountData);
+                }
+                let position = unsafe {
+                    Position::load_unchecked(&swig_roles[cursor..cursor + Position::LEN])?
+                };
+                let boundary = position.boundary() as usize;
+                if boundary < cursor + Position::LEN || boundary > roles_len {
+                    return Err(ProgramError::InvalidAccountData);
+                }
+
+                if position.id() == update_authority_v1.args.authority_to_update_id {
+                    found = true;
+                    auth_offset = cursor;
+                    act_offset = cursor + Position::LEN + position.authority_length() as usize;
+                    current_size = boundary - act_offset;
+                    break;
+                }
+                cursor = boundary;
+            }
+
+            if !found {
+                return Err(SwigError::InvalidAuthorityNotFoundByRoleId.into());
+            }
+            (current_size, auth_offset, act_offset)
+        };
+
+        if update_authority_v1.args.acting_role_id != 0
+            && matches!(
+                operation,
+                AuthorityUpdateOperation::ReplaceAll | AuthorityUpdateOperation::AddActions
+            )
+        {
+            reject_root_recovery_grants(update_authority_v1.get_actions_data()?)?;
+        }
+
+        let prealloc_size_diff = match operation {
+            AuthorityUpdateOperation::ReplaceAll => {
+                let new_actions = update_authority_v1.get_actions_data()?;
+                new_actions.len() as i64 - current_actions_size as i64
+            },
+            AuthorityUpdateOperation::AddActions => {
+                let new_actions = update_authority_v1.get_actions_data()?;
+                new_actions.len() as i64 // Adding to existing, so just the new size
+            },
+            AuthorityUpdateOperation::RemoveActionsByType => {
+                // For remove operations, we need to calculate how much will be removed
+                // This is complex, so for now we'll calculate it in the operation function
+                0 // Will be calculated in the operation
+            },
+            AuthorityUpdateOperation::RemoveActionsByIndex => {
+                // For remove operations, we need to calculate how much will be removed
+                // This is complex, so for now we'll calculate it in the operation function
+                0 // Will be calculated in the operation
+            },
+        };
+
+        let refund_destination = if operation == AuthorityUpdateOperation::AddActions
+            || (operation == AuthorityUpdateOperation::ReplaceAll && prealloc_size_diff >= 0)
+        {
+            ctx.accounts.payer
+        } else {
+            crate::util::rent::refund_destination(
+                rent_claimer::read_strict(parts.tail)?,
+                ctx.accounts.swig,
+                crate::util::rent::WalletAddress::Derive,
+                ctx.accounts.payer,
+                all_accounts,
+            )?
+        };
+
+        // V1 child metadata lives inside its role action. Until the child close
+        // path tombstones that action, do not allow update operations that can
+        // replace or remove it. AddActions is structurally append-only and safe.
+        if operation != AuthorityUpdateOperation::AddActions
+            && active_sub_account_count::has_active_v1(
+                &swig_roles[actions_offset..actions_offset + current_actions_size],
+            )?
+        {
+            return Err(SwigError::ActiveV1SubAccountMustBeClosed.into());
+        }
+
+        (
+            saved_tail,
+            refund_destination,
+            swig.roles,
+            roles_len,
+            current_actions_size,
+            authority_offset,
+            actions_offset,
+            prealloc_size_diff,
+            swig.sub_account_counter,
+        )
     };
 
     // Handle account reallocation if size changed (before operations)
-    let new_reserved_lamports = if size_diff != 0 {
-        let new_size = (swig_data_len as i64 + size_diff) as usize;
+    if prealloc_size_diff > 0 {
+        let new_size = (account_len as i64 + prealloc_size_diff) as usize;
+        // Align role storage only; padding the typed tail makes it invalid.
+        let roles_size = new_size
+            .checked_sub(saved_tail.len())
+            .ok_or(ProgramError::InvalidAccountData)?;
         let aligned_size =
-            core::alloc::Layout::from_size_align(new_size, core::mem::size_of::<u64>())
+            core::alloc::Layout::from_size_align(roles_size, core::mem::size_of::<u64>())
                 .map_err(|_| SwigError::InvalidAlignment)?
                 .pad_to_align()
-                .size();
+                .size()
+                .checked_add(saved_tail.len())
+                .ok_or(ProgramError::InvalidAccountData)?;
 
+        let previous_len = account_len;
         ctx.accounts.swig.realloc(aligned_size, false)?;
+        account_len = aligned_size;
 
-        let cost = Rent::get()?.minimum_balance(aligned_size);
         let current_lamports = unsafe { *ctx.accounts.swig.borrow_lamports_unchecked() };
 
-        let additional_cost = cost.saturating_sub(current_lamports);
+        let additional_cost = crate::util::rent::growth_cost(
+            &Rent::get()?,
+            current_lamports,
+            previous_len,
+            aligned_size,
+        );
 
         if additional_cost > 0 {
             Transfer {
@@ -682,95 +983,234 @@ pub fn update_authority_v1(
             }
             .invoke()?;
         }
-
-        cost
-    } else {
-        // No size change, so no need to transfer additional funds
-        0
-    };
+    }
 
     // Get fresh references to the swig account data after reallocation
     let swig_account_data = unsafe { ctx.accounts.swig.borrow_mut_data_unchecked() };
-    let (swig_header, swig_roles) = unsafe { swig_account_data.split_at_mut_unchecked(Swig::LEN) };
-    let _swig = unsafe { Swig::load_mut_unchecked(swig_header)? };
+    saved_tail.restore(swig_account_data)?;
+    let (_, swig_roles_and_tail) = unsafe { swig_account_data.split_at_mut_unchecked(Swig::LEN) };
+    let roles_capacity_len = swig_roles_and_tail
+        .len()
+        .checked_sub(saved_tail.len())
+        .ok_or(ProgramError::InvalidAccountData)?;
+    let (swig_roles, _) = unsafe { swig_roles_and_tail.split_at_mut_unchecked(roles_capacity_len) };
 
-    let mut size_diff = 0;
     // Now perform the operation with the reallocated account
-    match operation {
+    let size_diff = match operation {
         AuthorityUpdateOperation::ReplaceAll => {
             let new_actions = update_authority_v1.get_actions_data()?;
+            ActionLoader::validate_destination_limit_duplicates(new_actions)?;
             perform_replace_all_operation(
                 swig_roles,
-                swig_data_len,
+                current_roles_len,
                 authority_offset,
                 actions_offset,
                 current_actions_size,
                 new_actions,
                 update_authority_v1.args.authority_to_update_id,
-            )?;
+                sub_account_counter,
+            )?
         },
         AuthorityUpdateOperation::AddActions => {
             let new_actions = update_authority_v1.get_actions_data()?;
             perform_add_actions_operation(
                 swig_roles,
-                swig_data_len,
+                current_roles_len,
                 authority_offset,
                 actions_offset,
                 current_actions_size,
                 new_actions,
                 update_authority_v1.args.authority_to_update_id,
-            )?;
+                sub_account_counter,
+            )?
         },
         AuthorityUpdateOperation::RemoveActionsByType => {
             let remove_types = update_authority_v1.get_remove_types()?;
-            size_diff = perform_remove_by_type_operation(
+            perform_remove_by_type_operation(
                 swig_roles,
-                swig_data_len,
+                current_roles_len,
                 authority_offset,
                 actions_offset,
                 current_actions_size,
                 remove_types,
                 update_authority_v1.args.authority_to_update_id,
-            )?;
+                sub_account_counter,
+            )?
         },
         AuthorityUpdateOperation::RemoveActionsByIndex => {
             let remove_indices = update_authority_v1.get_remove_indices()?;
-            size_diff = perform_remove_by_index_operation(
+            perform_remove_by_index_operation(
                 swig_roles,
-                swig_data_len,
+                current_roles_len,
                 authority_offset,
                 actions_offset,
                 current_actions_size,
                 &remove_indices,
                 update_authority_v1.args.authority_to_update_id,
-            )?;
+                sub_account_counter,
+            )?
         },
-    }
+    };
+
+    // Validate the actual post-update state. Returning an error rolls the
+    // instruction back atomically.
+    let updated_roles_len = current_roles_len
+        .checked_add_signed(size_diff as isize)
+        .ok_or(ProgramError::InvalidAccountData)?;
+    let updated_roles = swig_roles
+        .get(..updated_roles_len)
+        .ok_or(ProgramError::InvalidAccountData)?;
+    ensure_admin_remains(updated_roles, role_count)?;
 
     if size_diff < 0 {
-        let new_size = (swig_data_len as i64 + size_diff) as usize;
+        let new_size = (account_len as i64 + size_diff) as usize;
+        // Align role storage only; padding the typed tail makes it invalid.
+        let roles_size = new_size
+            .checked_sub(saved_tail.len())
+            .ok_or(ProgramError::InvalidAccountData)?;
         let aligned_size =
-            core::alloc::Layout::from_size_align(new_size, core::mem::size_of::<u64>())
+            core::alloc::Layout::from_size_align(roles_size, core::mem::size_of::<u64>())
                 .map_err(|_| SwigError::InvalidAlignment)?
                 .pad_to_align()
-                .size();
+                .size()
+                .checked_add(saved_tail.len())
+                .ok_or(ProgramError::InvalidAccountData)?;
 
         ctx.accounts.swig.resize(aligned_size)?;
 
-        let cost = Rent::get()?.minimum_balance(aligned_size);
+        let rent = Rent::get()?;
+        let cost = crate::util::rent::minimum_balance(&rent, aligned_size);
         let current_lamports = unsafe { *ctx.accounts.swig.borrow_lamports_unchecked() };
 
-        let additional_cost = current_lamports.saturating_sub(cost);
+        // Refund only the reserve released by shrinking, preserving wallet SOL.
+        let additional_cost = crate::util::rent::minimum_balance(&rent, account_len)
+            .saturating_sub(cost)
+            .min(current_lamports.saturating_sub(cost));
 
         if additional_cost > 0 {
             unsafe {
                 *ctx.accounts.swig.borrow_mut_lamports_unchecked() =
                     current_lamports - additional_cost;
-                *ctx.accounts.payer.borrow_mut_lamports_unchecked() =
-                    ctx.accounts.payer.lamports() + additional_cost;
+                *refund_destination.borrow_mut_lamports_unchecked() = refund_destination
+                    .lamports()
+                    .checked_add(additional_cost)
+                    .ok_or(ProgramError::ArithmeticOverflow)?;
             };
         }
     }
+    let swig_account_data = unsafe { ctx.accounts.swig.borrow_mut_data_unchecked() };
+    let roles_end = Swig::roles_end_offset(swig_account_data)?;
+    swig_account_data[roles_end..].fill(0);
+    saved_tail.restore_at(swig_account_data, roles_end)?;
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use swig_state::{
+        action::{all::All, manage_authority::ManageAuthority, Action, Actionable},
+        authority::{ed25519::ED25519Authority, AuthorityType},
+        swig::{Swig, SwigBuilder},
+        tail::{rent_claimer, SavedTail},
+        IntoBytes, TransmutableMut,
+    };
+
+    #[test]
+    fn from_instruction_bytes_rejects_short_actions_payload() {
+        let args = UpdateAuthorityV1Args::new(0, 1, 8, 0);
+        let mut data = args.into_bytes().unwrap().to_vec();
+        data.extend_from_slice(&[1, 2]);
+
+        assert!(matches!(
+            UpdateAuthorityV1::from_instruction_bytes(&data),
+            Err(ProgramError::Custom(code))
+                if code == SwigError::InvalidSwigUpdateAuthorityInstructionDataTooShort as u32
+        ));
+    }
+
+    #[test]
+    fn perform_replace_all_growth_preserves_tail_region() -> Result<(), ProgramError> {
+        let mut account_buffer = vec![0u8; Swig::LEN + 256];
+        let swig = Swig::new([1u8; 32], 255, 0);
+        let mut builder = SwigBuilder::create(&mut account_buffer, swig)?;
+
+        let authority = ED25519Authority {
+            public_key: [2u8; 32],
+        };
+        let all_data = All {}.into_bytes()?;
+        let all_header = Action::new(
+            All::TYPE,
+            all_data.len() as u16,
+            Action::LEN as u32 + all_data.len() as u32,
+        );
+        let all_actions = [all_header.into_bytes()?, all_data].concat();
+        builder.add_role(
+            AuthorityType::Ed25519,
+            authority.into_bytes()?,
+            &all_actions,
+        )?;
+        drop(builder);
+
+        let roles_end = Swig::roles_end_offset(&account_buffer)?;
+        account_buffer.truncate(roles_end);
+        let tail = rent_claimer::entry(&[77u8; 32]);
+        account_buffer.extend_from_slice(&tail);
+        let expected_tail = tail.to_vec();
+
+        let saved_tail = {
+            let (_, tail_slice) = Swig::split_roles_and_tail_mut(&mut account_buffer)?;
+            SavedTail::take(tail_slice)?
+        };
+
+        let ma_data = ManageAuthority {}.into_bytes()?;
+        let ma_header = Action::new(
+            ManageAuthority::TYPE,
+            ma_data.len() as u16,
+            Action::LEN as u32 + ma_data.len() as u32,
+        );
+        let grown_actions = [all_actions.as_slice(), ma_header.into_bytes()?, ma_data].concat();
+        let expected_diff = grown_actions.len() as i64 - all_actions.len() as i64;
+
+        account_buffer.resize((account_buffer.len() as i64 + expected_diff) as usize, 0);
+        saved_tail.restore(&mut account_buffer)?;
+
+        let (roles_len, authority_offset, actions_offset, current_actions_size) = {
+            let (roles, _) = Swig::split_roles_and_tail(&account_buffer)?;
+            let position = unsafe { Position::load_unchecked(&roles[..Position::LEN])? };
+            let authority_offset = 0usize;
+            let actions_offset = Position::LEN + position.authority_length() as usize;
+            let current_actions_size = position.boundary() as usize - actions_offset;
+            (
+                roles.len(),
+                authority_offset,
+                actions_offset,
+                current_actions_size,
+            )
+        };
+
+        {
+            let (swig_header, roles_and_tail) = account_buffer.split_at_mut(Swig::LEN);
+            let _swig = unsafe { Swig::load_mut_unchecked(swig_header)? };
+            let roles_capacity_len = roles_and_tail.len() - saved_tail.len();
+            let (roles_capacity, _) = roles_and_tail.split_at_mut(roles_capacity_len);
+            let applied = perform_replace_all_operation(
+                roles_capacity,
+                roles_len,
+                authority_offset,
+                actions_offset,
+                current_actions_size,
+                &grown_actions,
+                0,
+                0,
+            )?;
+            assert_eq!(applied, expected_diff);
+        }
+
+        saved_tail.restore(&mut account_buffer)?;
+        let (_, tail_after) = Swig::split_roles_and_tail(&account_buffer)?;
+        assert_eq!(tail_after, expected_tail.as_slice());
+        Ok(())
+    }
 }

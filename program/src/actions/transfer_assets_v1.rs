@@ -6,20 +6,15 @@
 /// old swig account to the new wallet address structure.
 use no_padding::NoPadding;
 use pinocchio::{
-    account_info::AccountInfo,
-    instruction::Signer,
-    memory::sol_memcmp,
-    msg,
-    program_error::ProgramError,
-    pubkey::Pubkey,
-    sysvars::{clock::Clock, Sysvar},
-    ProgramResult,
+    account_info::AccountInfo, instruction::Signer, memory::sol_memcmp, msg,
+    program_error::ProgramError, pubkey::Pubkey, sysvars::Sysvar, ProgramResult,
 };
 use swig_assertions::{check_self_owned, check_self_pda};
 use swig_state::{
     action::{all::All, manage_authority::ManageAuthority},
+    authority::AuthorityType,
     role::RoleMut,
-    swig::{swig_account_signer, swig_wallet_address_seeds_with_bump, Swig},
+    swig::{swig_wallet_address_seeds_with_bump, Swig},
     Discriminator, IntoBytes, SwigAuthenticateError, Transmutable,
 };
 
@@ -29,9 +24,97 @@ use crate::{
         accounts::{Context, TransferAssetsV1Accounts},
         SwigInstruction,
     },
-    util::TokenTransfer,
+    util::{config_signer, TokenTransfer},
     AccountClassification, SPL_TOKEN_2022_ID, SPL_TOKEN_ID,
 };
+
+const FIXED_ACCOUNT_COUNT: usize = 4;
+const AUTHORITY_CONTEXT_ACCOUNT_COUNT: usize = 1;
+const SPL_MIGRATION_ACCOUNT_COUNT: usize = 3;
+const TOKEN_ACCOUNT_BASE_LEN: usize = 165;
+const TOKEN_ACCOUNT_AMOUNT_START: usize = 64;
+const TOKEN_ACCOUNT_AMOUNT_END: usize = 72;
+const TOKEN_ACCOUNT_STATE_OFFSET: usize = 108;
+const TOKEN_ACCOUNT_STATE_INITIALIZED: u8 = 1;
+
+fn validate_spl_migration(
+    source_token_account: &AccountInfo,
+    destination_token_account: &AccountInfo,
+    token_program: &AccountInfo,
+    swig: &Pubkey,
+    swig_wallet_address: &Pubkey,
+) -> ProgramResult {
+    if token_program.key() != &SPL_TOKEN_ID && token_program.key() != &SPL_TOKEN_2022_ID {
+        return Err(ProgramError::IncorrectProgramId);
+    }
+    if !source_token_account.is_writable() || !destination_token_account.is_writable() {
+        return Err(SwigError::InvalidOperation.into());
+    }
+    if source_token_account.owner() != token_program.key()
+        || destination_token_account.owner() != token_program.key()
+    {
+        return Err(SwigError::OwnerMismatchTokenAccount.into());
+    }
+
+    let source_data = source_token_account.try_borrow_data()?;
+    let destination_data = destination_token_account.try_borrow_data()?;
+    if source_data.len() < TOKEN_ACCOUNT_BASE_LEN
+        || destination_data.len() < TOKEN_ACCOUNT_BASE_LEN
+        || source_data[TOKEN_ACCOUNT_STATE_OFFSET] != TOKEN_ACCOUNT_STATE_INITIALIZED
+        || destination_data[TOKEN_ACCOUNT_STATE_OFFSET] != TOKEN_ACCOUNT_STATE_INITIALIZED
+    {
+        return Err(ProgramError::InvalidAccountData);
+    }
+    // In the canonical SPL token-account layout, bytes 0..32 store the mint.
+    // The source and destination must therefore represent the same token.
+    if unsafe { sol_memcmp(&source_data[..32], &destination_data[..32], 32) } != 0 {
+        return Err(SwigError::InvalidOperation.into());
+    }
+    // Bytes 32..64 store the token-account authority (not AccountInfo::owner).
+    // The source must be controlled by the Swig state PDA, and the destination
+    // must be controlled by the Swig wallet-address PDA.
+    if unsafe { sol_memcmp(&source_data[32..64], swig.as_ref(), 32) } != 0
+        || unsafe { sol_memcmp(&destination_data[32..64], swig_wallet_address.as_ref(), 32) } != 0
+    {
+        return Err(SwigError::InvalidSwigTokenAccountOwner.into());
+    }
+
+    Ok(())
+}
+
+fn spl_tail_start(
+    accounts: &[AccountInfo],
+    authority_type: AuthorityType,
+    session_based: bool,
+    authority_payload: &[u8],
+) -> Result<usize, ProgramError> {
+    let authority_context_index = if session_based {
+        authority_payload.first().copied()
+    } else {
+        match authority_type {
+            AuthorityType::Ed25519 | AuthorityType::ProgramExec => {
+                authority_payload.first().copied()
+            },
+            AuthorityType::Secp256r1 => authority_payload.get(12).copied(),
+            AuthorityType::Secp256k1 => accounts
+                .get(FIXED_ACCOUNT_COUNT)
+                .filter(|account| account.key() == &crate::ID)
+                .map(|_| FIXED_ACCOUNT_COUNT as u8),
+            _ => return Err(SwigError::InvalidAuthorityType.into()),
+        }
+    }
+    .map(usize::from);
+
+    match authority_context_index {
+        // A fixed account, such as the payer, may also authenticate the role.
+        None | Some(0..=3) => Ok(FIXED_ACCOUNT_COUNT),
+        // Public builders place a dedicated authority context directly after
+        // the fixed prefix.
+        Some(FIXED_ACCOUNT_COUNT) => Ok(FIXED_ACCOUNT_COUNT + AUTHORITY_CONTEXT_ACCOUNT_COUNT),
+        // Reject gaps between the fixed prefix and variadic SPL triples.
+        Some(_) => Err(SwigError::InvalidAccountsLength.into()),
+    }
+}
 
 /// Arguments for transferring assets from swig account to swig wallet address.
 ///
@@ -108,8 +191,8 @@ impl<'a> TransferAssetsV1<'a> {
 /// This function:
 /// 1. Validates that the swig account has been migrated (has wallet_bump)
 /// 2. Authenticates the authority has All or ManageAuthority permissions
-/// 3. Transfers all SOL from swig account to swig wallet address
-/// 4. Transfers all SPL tokens from swig account to swig wallet address
+/// 3. Transfers all SPL tokens from swig account to swig wallet address
+/// 4. Transfers excess SOL from swig account to swig wallet address
 ///
 /// # Arguments
 /// * `ctx` - Account context containing swig, wallet address, payer accounts
@@ -132,13 +215,13 @@ pub fn transfer_assets_v1(
 
     // Load and validate swig account
     let swig_account_data = unsafe { ctx.accounts.swig.borrow_mut_data_unchecked() };
-    let (swig_header, swig_roles) = unsafe { swig_account_data.split_at_mut_unchecked(Swig::LEN) };
-    let swig = unsafe { Swig::load_unchecked(&swig_header)? };
-
     // Verify the swig account has the correct discriminator
-    if unsafe { *swig_header.get_unchecked(0) } != Discriminator::SwigConfigAccount as u8 {
+    if swig_account_data[0] != Discriminator::SwigConfigAccount as u8 {
         return Err(SwigError::InvalidSwigAccountDiscriminator.into());
     }
+    let parts = Swig::split_parts_mut(swig_account_data)?;
+    let swig = parts.state;
+    let swig_roles = parts.roles;
 
     // Ensure this is a migrated swig account (has wallet_bump)
     if swig.wallet_bump == 0 {
@@ -154,30 +237,19 @@ pub fn transfer_assets_v1(
 
     // Get the role and authenticate the authority
     let role_id = transfer_ix.args.role_id;
-    let role_opt = Swig::get_mut_role(role_id, swig_roles)?;
+
+    let role_opt = swig_state::authority::counter::authenticate_role(
+        swig_roles,
+        role_id,
+        accounts,
+        transfer_ix.authority_payload,
+        transfer_ix.args.into_bytes()?,
+        false,
+    )?;
     if role_opt.is_none() {
         return Err(SwigError::InvalidAuthorityNotFoundByRoleId.into());
     }
-    let role = role_opt.unwrap();
-
-    // Authenticate the authority
-    let current_slot = Clock::get()?.slot;
-
-    if role.authority.session_based() {
-        role.authority.authenticate_session(
-            accounts,
-            transfer_ix.authority_payload,
-            transfer_ix.args.into_bytes()?,
-            current_slot,
-        )?;
-    } else {
-        role.authority.authenticate(
-            accounts,
-            transfer_ix.authority_payload,
-            transfer_ix.args.into_bytes()?,
-            current_slot,
-        )?;
-    }
+    let (role, _) = role_opt.unwrap();
 
     // Check if the role has All or ManageAuthority permissions
     let has_all_permission = role.get_action::<All>(&[])?.is_some();
@@ -186,16 +258,74 @@ pub fn transfer_assets_v1(
         return Err(SwigAuthenticateError::PermissionDeniedMissingPermission.into());
     }
 
-    // Create signer seeds for the swig account
-    let bump = [swig.bump];
-    let swig_signer = swig_account_signer(ctx.accounts.swig.key().as_ref(), &bump);
+    // Derive the tail boundary from the authenticated authority context. The
+    // context may reuse a fixed signer account or occupy account 4, while
+    // direct Secp256k1 authentication has no context account.
+    let spl_tail_start = spl_tail_start(
+        accounts,
+        role.authority.authority_type(),
+        role.authority.session_based(),
+        transfer_ix.authority_payload,
+    )?;
+    let spl_accounts = accounts
+        .get(spl_tail_start..)
+        .ok_or(SwigError::InvalidAccountsLength)?;
 
-    // Transfer SOL from swig to swig wallet address
+    // Validate the complete variadic layout before sweeping SOL. Returning an
+    // error here prevents a successful partial migration and keeps the whole
+    // instruction atomic.
+    if spl_accounts.len() % SPL_MIGRATION_ACCOUNT_COUNT != 0 {
+        return Err(SwigError::InvalidAccountsLength.into());
+    }
+    for migration_accounts in spl_accounts.chunks_exact(SPL_MIGRATION_ACCOUNT_COUNT) {
+        validate_spl_migration(
+            &migration_accounts[0],
+            &migration_accounts[1],
+            &migration_accounts[2],
+            ctx.accounts.swig.key(),
+            ctx.accounts.swig_wallet_address.key(),
+        )?;
+    }
+
+    let swig_signer = config_signer(swig_account_data, *ctx.accounts.swig.key())?;
+
+    // Calculate the native sweep before executing any transfers.
     let swig_lamports = ctx.accounts.swig.lamports();
     let rent = pinocchio::sysvars::rent::Rent::get()?;
     let swig_data_len = ctx.accounts.swig.data_len();
-    let min_rent = rent.minimum_balance(swig_data_len);
+    let min_rent = crate::util::rent::minimum_balance(&rent, swig_data_len);
 
+    // Transfer SPL tokens from the validated variadic account tail.
+    for migration_accounts in spl_accounts.chunks_exact(SPL_MIGRATION_ACCOUNT_COUNT) {
+        let source_token_account = &migration_accounts[0];
+        let dest_token_account = &migration_accounts[1];
+        let token_program = &migration_accounts[2];
+
+        // The complete tail was validated before any mutation. Re-read each
+        // source amount immediately before its CPI so duplicate source entries
+        // cannot transfer a stale balance.
+        let source_data = unsafe { source_token_account.borrow_data_unchecked() };
+        let amount_bytes = &source_data[TOKEN_ACCOUNT_AMOUNT_START..TOKEN_ACCOUNT_AMOUNT_END];
+        let amount = u64::from_le_bytes(amount_bytes.try_into().unwrap());
+
+        // A valid zero-balance account is the only migration entry that may be
+        // skipped. Malformed entries always failed during preflight above.
+        if amount == 0 {
+            continue;
+        }
+
+        let token_transfer = TokenTransfer {
+            token_program: token_program.key(),
+            from: source_token_account,
+            to: dest_token_account,
+            authority: ctx.accounts.swig,
+            amount,
+        };
+        token_transfer.invoke_signed(&[(&swig_signer).into()])?;
+    }
+
+    // Sweep SOL after token CPIs: those CPIs include the config but not the
+    // wallet, so a pending config debit would fail the CPI balance check.
     if swig_lamports > min_rent {
         let transfer_amount = swig_lamports - min_rent;
         // Transfer SOL by directly manipulating lamports
@@ -204,91 +334,6 @@ pub fn transfer_assets_v1(
             *ctx.accounts
                 .swig_wallet_address
                 .borrow_mut_lamports_unchecked() += transfer_amount;
-        }
-    }
-
-    // Transfer SPL tokens
-    // We need to iterate through the remaining accounts to find token accounts
-    let base_account_count = 4; // swig, swig_wallet_address, payer, system_program
-
-    if accounts.len() > base_account_count {
-        for i in (base_account_count..accounts.len()).step_by(3) {
-            // Each token transfer requires 3 accounts: source, destination, token_program
-            if i + 2 >= accounts.len() {
-                break;
-            }
-
-            let source_token_account = &accounts[i];
-            let dest_token_account = &accounts[i + 1];
-            let token_program = &accounts[i + 2];
-
-            // Verify this is a valid token program
-            if token_program.key() != &SPL_TOKEN_ID && token_program.key() != &SPL_TOKEN_2022_ID {
-                continue;
-            }
-
-            // Check if source account is owned by swig account
-            let source_data = source_token_account.try_borrow_data()?;
-            if source_data.len() < 72 {
-                continue;
-            }
-
-            let source_owner_bytes = &source_data[32..64];
-            if unsafe { sol_memcmp(source_owner_bytes, ctx.accounts.swig.key().as_ref(), 32) } != 0
-            {
-                continue;
-            }
-
-            // Check if destination account is owned by swig wallet address
-            let dest_data = dest_token_account.try_borrow_data()?;
-            if dest_data.len() < 72 {
-                drop(source_data);
-                continue;
-            }
-
-            let dest_owner_bytes = &dest_data[32..64];
-            if unsafe {
-                sol_memcmp(
-                    dest_owner_bytes,
-                    ctx.accounts.swig_wallet_address.key().as_ref(),
-                    32,
-                )
-            } != 0
-            {
-                drop(source_data);
-                drop(dest_data);
-                continue;
-            }
-
-            // Get the token balance
-            let amount_bytes = &source_data[64..72];
-            let amount = unsafe {
-                u64::from_le_bytes([
-                    amount_bytes[0],
-                    amount_bytes[1],
-                    amount_bytes[2],
-                    amount_bytes[3],
-                    amount_bytes[4],
-                    amount_bytes[5],
-                    amount_bytes[6],
-                    amount_bytes[7],
-                ])
-            };
-
-            if amount > 0 {
-                drop(source_data); // Release borrow
-                drop(dest_data); // Release borrow
-
-                // Transfer tokens using CPI
-                let token_transfer = TokenTransfer {
-                    token_program: token_program.key(),
-                    from: source_token_account,
-                    to: dest_token_account,
-                    authority: ctx.accounts.swig,
-                    amount,
-                };
-                token_transfer.invoke_signed(&[(&swig_signer).into()])?;
-            }
         }
     }
 

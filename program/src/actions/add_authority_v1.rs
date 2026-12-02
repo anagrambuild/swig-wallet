@@ -6,16 +6,17 @@ use pinocchio::{
     account_info::AccountInfo,
     msg,
     program_error::ProgramError,
-    sysvars::{clock::Clock, rent::Rent, Sysvar},
+    sysvars::{rent::Rent, Sysvar},
     ProgramResult,
 };
 use pinocchio_system::instructions::Transfer;
 use swig_assertions::{check_bytes_match, check_self_owned};
 use swig_state::{
-    action::{all::All, manage_authority::ManageAuthority},
+    action::{all::All, manage_authority::ManageAuthority, ActionLoader},
     authority::{authority_type_to_length, AuthorityType},
     role::Position,
     swig::{Swig, SwigBuilder},
+    tail::SavedTail,
     Discriminator, IntoBytes, SwigAuthenticateError, Transmutable, TransmutableMut,
 };
 
@@ -25,6 +26,7 @@ use crate::{
         accounts::{AddAuthorityV1Accounts, Context},
         SwigInstruction,
     },
+    util::reject_root_recovery_grants,
 };
 
 /// Struct representing the complete add authority instruction data.
@@ -118,17 +120,28 @@ impl<'a> AddAuthorityV1<'a> {
 
         let (inst, rest) = data.split_at(AddAuthorityV1Args::LEN);
         let args = unsafe { AddAuthorityV1Args::load_unchecked(inst)? };
-        let (authority_data, rest) = rest.split_at(args.new_authority_data_len as usize);
-        let (actions_payload, authority_payload) = rest.split_at(args.actions_data_len as usize);
+        let authority_data_len = args.new_authority_data_len as usize;
+        let actions_data_len = args.actions_data_len as usize;
+        let data_payload_len = AddAuthorityV1Args::LEN
+            .checked_add(authority_data_len)
+            .and_then(|len| len.checked_add(actions_data_len))
+            .ok_or(SwigError::InvalidSwigAddAuthorityInstructionDataTooShort)?;
+        if authority_data_len > rest.len() || data_payload_len > data.len() {
+            return Err(SwigError::InvalidSwigAddAuthorityInstructionDataTooShort.into());
+        }
+
+        let (authority_data, rest) = rest.split_at(authority_data_len);
+        if actions_data_len > rest.len() {
+            return Err(SwigError::InvalidSwigAddAuthorityInstructionDataTooShort.into());
+        }
+        let (actions_payload, authority_payload) = rest.split_at(actions_data_len);
 
         Ok(Self {
             args,
             authority_data,
             authority_payload,
             actions: actions_payload,
-            data_payload: &data[..AddAuthorityV1Args::LEN
-                + args.new_authority_data_len as usize
-                + args.actions_data_len as usize],
+            data_payload: &data[..data_payload_len],
         })
     }
 }
@@ -171,62 +184,69 @@ pub fn add_authority_v1(
     let swig_account_data = unsafe { ctx.accounts.swig.borrow_mut_data_unchecked() };
     let swig_data_len = swig_account_data.len();
     let new_authority_type = AuthorityType::try_from(add_authority_v1.args.new_authority_type)?;
-    {
+    let (saved_tail, account_size) = {
+        crate::require_swig_v2(swig_account_data)?;
         if swig_account_data[0] != Discriminator::SwigConfigAccount as u8 {
             return Err(SwigError::InvalidSwigAccountDiscriminator.into());
         }
-        let (swig_header, swig_roles) =
-            unsafe { swig_account_data.split_at_mut_unchecked(Swig::LEN) };
-        let swig = unsafe { Swig::load_mut_unchecked(swig_header)? };
-        let acting_role = Swig::get_mut_role(add_authority_v1.args.acting_role_id, swig_roles)?;
+        let parts = Swig::split_parts_mut(swig_account_data)?;
+        let saved_tail = SavedTail::take(parts.tail)?;
+        let swig = parts.state;
+        let swig_roles = parts.roles;
+
+        let acting_role = swig_state::authority::counter::authenticate_role(
+            swig_roles,
+            add_authority_v1.args.acting_role_id,
+            all_accounts,
+            add_authority_v1.authority_payload,
+            add_authority_v1.data_payload,
+            false,
+        )?;
         if acting_role.is_none() {
             return Err(SwigError::InvalidAuthorityNotFoundByRoleId.into());
         }
-        let acting_role = acting_role.unwrap();
+        let (acting_role, _) = acting_role.unwrap();
 
-        // Authenticate the caller
-        let clock = Clock::get()?;
-        let slot = clock.slot;
-
-        if acting_role.authority.session_based() {
-            acting_role.authority.authenticate_session(
-                all_accounts,
-                add_authority_v1.authority_payload,
-                add_authority_v1.data_payload,
-                slot,
-            )?;
-        } else {
-            acting_role.authority.authenticate(
-                all_accounts,
-                add_authority_v1.authority_payload,
-                add_authority_v1.data_payload,
-                slot,
-            )?;
-        }
         let all = acting_role.get_action::<All>(&[])?;
         let manage_authority = acting_role.get_action::<ManageAuthority>(&[])?;
 
         if all.is_none() && manage_authority.is_none() {
             return Err(SwigAuthenticateError::PermissionDeniedToManageAuthority.into());
         }
+        // Only root may appoint a recovery authority for root.
+        if add_authority_v1.args.acting_role_id != 0 {
+            reject_root_recovery_grants(add_authority_v1.actions)?;
+        }
+        ActionLoader::validate_v2_actions(add_authority_v1.actions, swig.sub_account_counter)?;
+        ActionLoader::validate_destination_limit_duplicates(add_authority_v1.actions)?;
         let new_authority_length = authority_type_to_length(&new_authority_type)?;
         let role_size = Position::LEN + new_authority_length + add_authority_v1.actions.len();
 
+        // Align role storage only: the typed tail has an exact, unpadded length.
         let account_size = core::alloc::Layout::from_size_align(
-            swig_data_len + role_size,
+            swig_data_len
+                .checked_sub(saved_tail.len())
+                .and_then(|len| len.checked_add(role_size))
+                .ok_or(ProgramError::InvalidAccountData)?,
             core::mem::size_of::<u64>(),
         )
         .map_err(|_| SwigError::InvalidAlignment)?
         .pad_to_align()
-        .size();
-        ctx.accounts.swig.realloc(account_size, false)?;
-
+        .size()
+        .checked_add(saved_tail.len())
+        .ok_or(ProgramError::InvalidAccountData)?;
+        (saved_tail, account_size)
+    };
+    ctx.accounts.swig.realloc(account_size, false)?;
+    {
         // Get current account lamports after reallocation
         let current_lamports = ctx.accounts.swig.lamports();
-        let required_lamports = Rent::get()?.minimum_balance(account_size);
-        let cost = required_lamports
-            .checked_sub(current_lamports)
-            .unwrap_or_default();
+        let cost = crate::util::rent::growth_cost(
+            &Rent::get()?,
+            current_lamports,
+            swig_data_len,
+            account_size,
+        );
 
         if cost > 0 {
             Transfer {
@@ -236,13 +256,59 @@ pub fn add_authority_v1(
             }
             .invoke()?;
         }
-    };
+    }
     let swig_account_data = unsafe { ctx.accounts.swig.borrow_mut_data_unchecked() };
-    let mut swig_builder = SwigBuilder::new_from_bytes(swig_account_data)?;
+    let (swig_header, roles_and_tail) =
+        unsafe { swig_account_data.split_at_mut_unchecked(Swig::LEN) };
+    let roles_capacity_len = roles_and_tail
+        .len()
+        .checked_sub(saved_tail.len())
+        .ok_or(ProgramError::InvalidAccountData)?;
+    let (swig_roles_capacity, _) =
+        unsafe { roles_and_tail.split_at_mut_unchecked(roles_capacity_len) };
+    let swig = unsafe { Swig::load_mut_unchecked(swig_header)? };
+    let mut swig_builder = SwigBuilder {
+        role_buffer: swig_roles_capacity,
+        swig,
+    };
     swig_builder.add_role(
         new_authority_type,
         add_authority_v1.authority_data,
         add_authority_v1.actions,
     )?;
+    let roles_end = Swig::roles_end_offset(swig_account_data)?;
+    swig_account_data[roles_end..].fill(0);
+    saved_tail.restore_at(swig_account_data, roles_end)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn from_instruction_bytes_rejects_short_authority_payload() {
+        let args = AddAuthorityV1Args::new(0, AuthorityType::Ed25519, 32, 8, 1);
+        let mut data = args.into_bytes().unwrap().to_vec();
+        data.extend_from_slice(&[1, 2]);
+
+        assert!(matches!(
+            AddAuthorityV1::from_instruction_bytes(&data),
+            Err(ProgramError::Custom(code))
+                if code == SwigError::InvalidSwigAddAuthorityInstructionDataTooShort as u32
+        ));
+    }
+
+    #[test]
+    fn from_instruction_bytes_rejects_short_actions_payload() {
+        let args = AddAuthorityV1Args::new(0, AuthorityType::Ed25519, 2, 8, 1);
+        let mut data = args.into_bytes().unwrap().to_vec();
+        data.extend_from_slice(&[1, 2, 3]);
+
+        assert!(matches!(
+            AddAuthorityV1::from_instruction_bytes(&data),
+            Err(ProgramError::Custom(code))
+                if code == SwigError::InvalidSwigAddAuthorityInstructionDataTooShort as u32
+        ));
+    }
 }

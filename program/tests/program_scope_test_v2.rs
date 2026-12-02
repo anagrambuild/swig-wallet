@@ -1,8 +1,8 @@
 #![cfg(feature = "program_scope_test")]
 // This file contains SignV2 tests specifically for the program_scope feature.
 // These tests mirror the SignV1 tests in program_scope_test.rs but use the new
-// SwigV2 account structure where funds are held in a separate swig_wallet_address
-// PDA rather than the swig config account directly.
+// SwigV2 account structure where funds are held in a separate
+// swig_wallet_address PDA rather than the swig config account directly.
 
 mod common;
 use common::*;
@@ -70,7 +70,8 @@ fn test_token_transfer_with_program_scope_v2() {
     let swig_create_result = create_swig_ed25519(&mut context, &swig_authority, id);
     assert!(swig_create_result.is_ok());
 
-    // Setup token accounts - for V2, the ATA is created for swig_wallet_address instead of swig
+    // Setup token accounts - for V2, the ATA is created for swig_wallet_address
+    // instead of swig
     let swig_wallet_ata = setup_ata(
         &mut context.svm,
         &mint_pubkey,
@@ -186,7 +187,8 @@ fn test_token_transfer_with_program_scope_v2() {
     println!("Regular token transfer accounts: {}", regular_tx_accounts);
 
     // Measure swig token transfer performance using SignV2
-    // The key difference: we transfer FROM swig_wallet_address, and use SignV2Instruction
+    // The key difference: we transfer FROM swig_wallet_address, and use
+    // SignV2Instruction
     let swig_transfer_ix = spl_token::instruction::transfer(
         &token_program_id,
         &swig_wallet_ata,
@@ -243,8 +245,13 @@ fn test_token_transfer_with_program_scope_v2() {
         "Account difference (swig - regular): {} accounts",
         account_difference
     );
-    // SignV2 may have slightly different overhead than SignV1
-    assert!(swig_transfer_cu - regular_transfer_cu <= 5633);
+    // Required wallet-PDA validation, measured at 76a48d1 with CI's scope
+    // fixture (SBPF v3, platform-tools v1.53, LiteSVM 0.16): 7,837 total CU.
+    assert!(swig_transfer_cu - regular_transfer_cu <= 7761);
+    assert!(
+        swig_transfer_cu <= 7_837,
+        "ProgramScope SignV2 consumed {swig_transfer_cu} CU, exceeding the wallet-validation baseline of 7837 CU"
+    );
 }
 
 /// Helper function to perform token transfers through the swig using SignV2
@@ -463,8 +470,8 @@ fn read_program_scope_state_v2(
     None
 }
 
-/// This test verifies the functionality of RecurringLimit ProgramScope using SignV2
-/// This is the SignV2 equivalent of test_recurring_limit_program_scope
+/// This test verifies the functionality of RecurringLimit ProgramScope using
+/// SignV2 This is the SignV2 equivalent of test_recurring_limit_program_scope
 #[test_log::test]
 fn test_recurring_limit_program_scope_v2() {
     let mut context = setup_test_context().unwrap();
@@ -565,7 +572,8 @@ fn test_recurring_limit_program_scope_v2() {
     // Expire the blockhash after adding authority
     context.svm.expire_blockhash();
 
-    // Mint tokens to the swig wallet's token account (enough for multiple transfers)
+    // Mint tokens to the swig wallet's token account (enough for multiple
+    // transfers)
     let initial_token_amount = 2000;
     mint_to(
         &mut context.svm,
@@ -775,8 +783,9 @@ fn test_recurring_limit_program_scope_v2() {
     println!("RecurringLimit ProgramScope test completed successfully (SignV2)!");
 }
 
-/// Test that verifies ProgramScope limit enforcement in CPI scenarios using SignV2
-/// This is the SignV2 equivalent of test_program_scope_token_limit_cpi_enforcement
+/// Test that verifies ProgramScope limit enforcement in CPI scenarios using
+/// SignV2 This is the SignV2 equivalent of
+/// test_program_scope_token_limit_cpi_enforcement
 #[test_log::test]
 fn test_program_scope_token_limit_cpi_enforcement_v2() {
     use swig_state::IntoBytes;
@@ -925,12 +934,13 @@ fn test_program_scope_token_limit_cpi_enforcement_v2() {
     ];
 
     let (final_accounts, compact_ixs) = swig_interface::compact_instructions(
-        swig,
+        swig_wallet_address,
         initial_accounts,
         vec![fund_swig_ix, withdraw_ix],
-    );
+    )
+    .unwrap();
 
-    let instruction_payload = compact_ixs.into_bytes();
+    let instruction_payload = compact_ixs.into_bytes().unwrap();
 
     // Prepare the `sign_v2` instruction manually
     let sign_args = SignV2Args::new(1, instruction_payload.len() as u16); // Role ID 1 for limited_authority
@@ -963,7 +973,8 @@ fn test_program_scope_token_limit_cpi_enforcement_v2() {
         initial_recipient_token_balance.amount
     );
     println!(
-        "Testing 500 token ProgramScope limit enforcement with funding+withdrawing {} tokens (SignV2)...",
+        "Testing 500 token ProgramScope limit enforcement with funding+withdrawing {} tokens \
+         (SignV2)...",
         transfer_amount
     );
 
@@ -1070,7 +1081,14 @@ fn test_program_scope_balance_underflow_check_v2() {
     )
     .unwrap();
 
-    // Mint initial tokens to the external funding account
+    mint_to(
+        &mut context.svm,
+        &mint_pubkey,
+        &context.default_payer,
+        &swig_wallet_ata,
+        500,
+    )
+    .unwrap();
     mint_to(
         &mut context.svm,
         &mint_pubkey,
@@ -1112,44 +1130,29 @@ fn test_program_scope_balance_underflow_check_v2() {
     )
     .unwrap();
 
-    // CPI 1: Fund the swig wallet ATA with tokens (deposit from external account)
-    let funding_amount = 500;
-    let funding_ix = spl_token::instruction::transfer(
-        &spl_token::ID,
-        &external_funding_ata,
-        &swig_wallet_ata,
-        &external_funding_account.pubkey(),
-        &[],
-        funding_amount,
-    )
-    .unwrap();
-
-    // CPI 2: Withdraw tokens from swig wallet ATA (should be properly tracked now)
-    // In V2, the authority is swig_wallet_address
+    // Withdraw only. Personal token deposits must be sibling ixs, not inner SignV2.
     let withdrawal_amount = 100;
     let withdrawal_ix = spl_token::instruction::transfer(
         &spl_token::ID,
         &swig_wallet_ata,
         &external_funding_ata,
-        &swig_wallet_address, // V2: swig_wallet_address signs for this withdrawal
+        &swig_wallet_address,
         &[],
         withdrawal_amount,
     )
     .unwrap();
 
-    // Compact the instructions for SignV2
     let initial_accounts = vec![
         AccountMeta::new(swig, false),
         AccountMeta::new(swig_wallet_address, false),
         AccountMeta::new_readonly(swig_authority.pubkey(), true),
         AccountMeta::new(external_funding_ata, false),
         AccountMeta::new(swig_wallet_ata, false),
-        AccountMeta::new_readonly(external_funding_account.pubkey(), true),
         AccountMeta::new_readonly(spl_token::ID, false),
     ];
     let (final_accounts, compact_ixs) =
-        compact_instructions(swig, initial_accounts, vec![funding_ix, withdrawal_ix]);
-    let instruction_payload = compact_ixs.into_bytes();
+        compact_instructions(swig_wallet_address, initial_accounts, vec![withdrawal_ix]).unwrap();
+    let instruction_payload = compact_ixs.into_bytes().unwrap();
 
     // Prepare the sign_v2 instruction
     let sign_args = SignV2Args::new(1, instruction_payload.len() as u16);
@@ -1174,11 +1177,7 @@ fn test_program_scope_balance_underflow_check_v2() {
     .unwrap();
     let tx = VersionedTransaction::try_new(
         VersionedMessage::V0(message),
-        &[
-            &context.default_payer,
-            &swig_authority,
-            &external_funding_account,
-        ],
+        &[&context.default_payer, &swig_authority],
     )
     .unwrap();
     let result = context.svm.send_transaction(tx);
@@ -1195,7 +1194,8 @@ fn test_program_scope_balance_underflow_check_v2() {
 }
 
 /// Test ProgramScope with secp256k1 authority using SignV2
-/// This tests that program scope limits work correctly with Ethereum-style signatures
+/// This tests that program scope limits work correctly with Ethereum-style
+/// signatures
 #[test_log::test]
 fn test_program_scope_with_secp256k1_authority_v2() {
     use alloy_primitives::B256;
@@ -1424,7 +1424,8 @@ fn test_program_scope_with_secp256k1_authority_v2() {
     );
 
     println!(
-        "✅ Successfully transferred {} tokens using secp256k1 authority with ProgramScope (SignV2)",
+        "✅ Successfully transferred {} tokens using secp256k1 authority with ProgramScope \
+         (SignV2)",
         transfer_amount
     );
 
@@ -1439,7 +1440,8 @@ fn test_program_scope_with_secp256k1_authority_v2() {
 }
 
 /// Test ProgramScope with secp256r1 authority using SignV2
-/// This tests that program scope limits work correctly with WebAuthn-style signatures
+/// This tests that program scope limits work correctly with WebAuthn-style
+/// signatures
 #[test_log::test]
 fn test_program_scope_with_secp256r1_authority_v2() {
     use openssl::{
@@ -1670,7 +1672,8 @@ fn test_program_scope_with_secp256r1_authority_v2() {
     );
 
     println!(
-        "✅ Successfully transferred {} tokens using secp256r1 authority with ProgramScope (SignV2)",
+        "✅ Successfully transferred {} tokens using secp256r1 authority with ProgramScope \
+         (SignV2)",
         transfer_amount
     );
 
@@ -1685,8 +1688,9 @@ fn test_program_scope_with_secp256r1_authority_v2() {
 }
 
 /// Test ProgramScope with multiple target accounts using SignV2
-/// This tests that an authority can have multiple ProgramScope actions for different accounts
-/// with the same program (e.g., multiple token accounts using the SPL Token program).
+/// This tests that an authority can have multiple ProgramScope actions for
+/// different accounts with the same program (e.g., multiple token accounts
+/// using the SPL Token program).
 #[test_log::test]
 fn test_program_scope_multiple_targets_v2() {
     let mut context = setup_test_context().unwrap();
@@ -2018,8 +2022,9 @@ fn test_program_scope_invalid_balance_field_indices_v2() {
     )
     .unwrap();
 
-    // Create ProgramScope with invalid balance field indices (end > account data length)
-    // SPL Token accounts are typically 165 bytes, so setting end to 200 is invalid
+    // Create ProgramScope with invalid balance field indices (end > account data
+    // length) SPL Token accounts are typically 165 bytes, so setting end to 200
+    // is invalid
     let invalid_program_scope = ProgramScope {
         program_id: spl_token::ID.to_bytes(),
         target_account: swig_wallet_ata.to_bytes(),
@@ -2112,12 +2117,14 @@ fn test_program_scope_invalid_balance_field_indices_v2() {
 // =============================================================================
 //
 // TODO: sign.rs tests that need SignV2 equivalents:
-// - test_sign_transfer_sol_with_additional_authority -> test_sign_v2_transfer_sol_with_additional_authority (EXISTS in sign_v2.rs)
+// - test_sign_transfer_sol_with_additional_authority ->
+//   test_sign_v2_transfer_sol_with_additional_authority (EXISTS in sign_v2.rs)
 // - test_sign_session_ed25519_sol_transfer -> needs SignV2 session test
 // - test_sign_session_ed25519_token_transfer -> needs SignV2 session test
 // - test_sign_session_secp256k1_token_transfer -> needs SignV2 session test
 // - test_swig_create_and_receive_multi_transfer -> needs SignV2 equivalent
-// - test_session_ed25519_does_not_allow_manage_authority -> needs SignV2 equivalent
+// - test_session_ed25519_does_not_allow_manage_authority -> needs SignV2
+//   equivalent
 //
 // TODO: sign_secp256k1.rs tests that need SignV2 equivalents:
 // - Many tests already have V2 versions in sign_secp256k1_v2.rs

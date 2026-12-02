@@ -122,6 +122,96 @@ pub enum SwigError {
     TokenAccountNotEmpty,
     /// Wallet has excess SOL balance (beyond rent-exempt minimum)
     WalletNotEmpty,
+    /// Replace authority instruction data is too short
+    InvalidSwigReplaceAuthorityInstructionDataTooShort,
+    /// Replace authority instruction payload is malformed
+    ReplaceAuthorityInvalidPayload,
+    /// External replacement proof does not match the requested state change
+    ReplaceAuthorityProofMismatch,
+    /// External replacement proof data is malformed
+    ReplaceAuthorityProofInvalidData,
+    /// External replacement proof accounts do not match the Swig
+    ReplaceAuthorityProofInvalidAccounts,
+    /// External replacement proof references an invalid instruction
+    ReplaceAuthorityProofInvalidInstruction,
+    /// Signer length is invalid for the target role
+    ReplaceAuthorityInvalidSignerLength,
+    /// Signer replacement does not support this signer type
+    UnsupportedReplaceAuthorityType,
+    /// Set rent claimer instruction data is too short
+    InvalidSwigSetRentClaimerInstructionDataTooShort,
+    /// Rent claimer can only be set once
+    RentClaimerAlreadySet,
+    /// Rent claimer pubkey is invalid
+    InvalidRentClaimerValue,
+    /// Close destination is invalid or does not match the configured rent
+    /// claimer
+    InvalidRentClaimerDestination,
+    /// V2 sub-account instruction data is too short
+    InvalidSwigCreateSubAccountV2InstructionDataTooShort,
+    /// Authority lacks the required V2 sub-account permission
+    AuthorityCannotCreateSubAccountV2,
+    /// Authority lacks a scoped V2 sub-account permission for this operation
+    PermissionDeniedMissingSubAccountV2Permission,
+    /// V2 sub-account state account owner mismatch
+    OwnerMismatchSubAccountV2State,
+    /// V2 sub-account parent Swig config address mismatch (legacy error name)
+    InvalidSwigSubAccountV2SwigIdMismatch,
+    /// V2 sub-account id mismatch between state and instruction
+    InvalidSwigSubAccountV2IdMismatch,
+    /// V2 sub-account is disabled (kill-switch off)
+    InvalidSwigSubAccountV2Disabled,
+    /// Invalid seed used for V2 sub-account derivation
+    InvalidSeedSubAccountV2,
+    /// Replacement signer must differ from the target role's current signer
+    ReplaceAuthoritySameSigner,
+    /// SignV2 wallet-address PDA owner or data length violated the invariant
+    WalletAddressInvariantViolation,
+    /// Parent Swig cannot close while any V2 sub-account remains active
+    ActiveSubAccountsRemain,
+    /// Active sub-account count would underflow
+    ActiveSubAccountCountUnderflow,
+    /// A sub-account must be disabled before it can be closed
+    SubAccountMustBeDisabled,
+    /// A role containing a live V1 sub-account cannot be removed or rewritten
+    ActiveV1SubAccountMustBeClosed,
+    /// Swig account has already migrated to the wallet-address layout
+    SwigAlreadyMigrated,
+    /// Inner CPIs modified the authenticating authority's personal SOL or token
+    /// accounts in a way that is not explained by ATA/account creation
+    PermissionDeniedAuthorityExternalAssetChange,
+    /// The authority mutation would leave the Swig without an `All` or
+    /// `ManageAuthority` role.
+    NoAdminAuthorityWouldRemain,
+    /// The payer must be a writable signer even when no rent top-up is needed
+    PayerMustBeWritableSigner,
+    /// Authorization lock instruction data is too short
+    InvalidAuthorizationLockInstructionDataTooShort,
+    /// Authorization lock amount must be non-zero
+    InvalidAuthorizationLockAmount,
+    /// Authorization lock expiry must be a future slot within the role's
+    /// maximum lock duration
+    InvalidAuthorizationLockExpiry,
+    /// Authorization lock asset must be the swig wallet address (native SOL)
+    /// or an initialized token account of the given mint owned by it, with no
+    /// delegate or foreign close authority
+    InvalidAuthorizationLockAsset,
+    /// Active locks on the asset account would exceed its balance
+    AuthorizationLockExceedsBalance,
+    /// The role's active locks for this asset would exceed its spending limit
+    AuthorizationLockExceedsSpendLimit,
+    /// No authorization lock exists with the given id
+    AuthorizationLockNotFound,
+    /// Only the creating role may release an active authorization lock
+    AuthorizationLockNotOwner,
+    /// The operation is blocked while an authorization lock is active
+    AuthorizationLockActive,
+    /// The transaction would spend a locked asset account below the amount
+    /// reserved by locks the signing role does not hold, or change its token
+    /// account authority, delegate, or state
+    AuthorizationLockViolated,
+    /// A role may not set or change its own maximum lock duration
+    AuthorizationLockDurationSelfUpdate,
 }
 
 /// Implements conversion from SwigError to ProgramError.

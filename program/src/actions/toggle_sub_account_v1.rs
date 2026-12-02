@@ -3,12 +3,7 @@
 /// sub-accounts, allowing authorized roles to control sub-account access.
 use no_padding::NoPadding;
 use pinocchio::{
-    account_info::AccountInfo,
-    msg,
-    program_error::ProgramError,
-    pubkey::Pubkey,
-    sysvars::{clock::Clock, Sysvar},
-    ProgramResult,
+    account_info::AccountInfo, msg, program_error::ProgramError, pubkey::Pubkey, ProgramResult,
 };
 use swig_assertions::*;
 use swig_state::{
@@ -99,6 +94,10 @@ impl<'a> ToggleSubAccountV1<'a> {
             return Err(SwigError::InvalidInstructionDataTooShort.into());
         }
 
+        if data[core::mem::offset_of!(ToggleSubAccountV1Args, enabled)] > 1 {
+            return Err(ProgramError::InvalidInstructionData);
+        }
+
         // Split the data into args and the rest (authority payload)
         let (args_data, authority_payload) = data.split_at(ToggleSubAccountV1Args::LEN);
 
@@ -146,9 +145,10 @@ pub fn toggle_sub_account_v1(
         return Err(SwigError::InvalidSwigAccountDiscriminator.into());
     }
 
-    // Split the swig account data to get the header and roles
-    let (swig_header, swig_roles) = unsafe { swig_account_data.split_at_mut_unchecked(Swig::LEN) };
-    let swig = unsafe { Swig::load_unchecked(swig_header)? };
+    // Split the swig account data to get the header and roles.
+    let parts = Swig::split_parts_mut(swig_account_data)?;
+    let swig = parts.state;
+    let swig_roles = parts.roles;
 
     msg!(
         "toggle_sub_account_v1: auth_role_id: {}",
@@ -158,14 +158,16 @@ pub fn toggle_sub_account_v1(
         "toggle_sub_account_v1: role_id: {}",
         toggle_sub_account.args.role_id
     );
+    let (role, _) = swig_state::authority::counter::authenticate_role(
+        swig_roles,
+        toggle_sub_account.args.auth_role_id,
+        all_accounts,
+        toggle_sub_account.authority_payload,
+        toggle_sub_account.data_payload,
+        false,
+    )?
+    .ok_or(SwigError::InvalidAuthorityNotFoundByRoleId)?;
     let action = if toggle_sub_account.args.auth_role_id != toggle_sub_account.args.role_id {
-        // 1. Check if authority role exists and authenticate
-        let role_opt = Swig::get_mut_role(toggle_sub_account.args.auth_role_id, swig_roles)?;
-        if role_opt.is_none() {
-            return Err(SwigError::InvalidAuthorityNotFoundByRoleId.into());
-        }
-        let mut role = role_opt.unwrap();
-        authenticate_authority(&mut role, all_accounts, &toggle_sub_account)?;
         let all_action = role.get_action::<All>(&[])?;
         let manage_authority_action = role.get_action::<ManageAuthority>(&[])?;
         if all_action.is_none() && manage_authority_action.is_none() {
@@ -192,9 +194,7 @@ pub fn toggle_sub_account_v1(
         if sub_acc_role_opt.is_none() {
             return Err(SwigError::InvalidAuthorityNotFoundByRoleId.into());
         }
-        let mut sub_account_role = sub_acc_role_opt.unwrap();
-
-        authenticate_authority(&mut sub_account_role, all_accounts, &toggle_sub_account)?;
+        let sub_account_role = sub_acc_role_opt.unwrap();
 
         let sub_account_action_mut = RoleMut::get_action_mut::<SubAccount>(
             sub_account_role.actions,
@@ -216,30 +216,47 @@ pub fn toggle_sub_account_v1(
     Ok(())
 }
 
-pub fn authenticate_authority(
-    role: &mut RoleMut<'_>,
-    all_accounts: &[AccountInfo],
-    toggle_sub_account: &ToggleSubAccountV1<'_>,
-) -> ProgramResult {
-    // Authenticate the authority
-    let clock = Clock::get()?;
-    let slot = clock.slot;
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-    // Authenticate based on authority type (session-based or not)
-    if role.authority.session_based() {
-        role.authority.authenticate_session(
-            all_accounts,
-            toggle_sub_account.authority_payload,
-            toggle_sub_account.data_payload,
-            slot,
-        )?;
-    } else {
-        role.authority.authenticate(
-            all_accounts,
-            toggle_sub_account.authority_payload,
-            toggle_sub_account.data_payload,
-            slot,
-        )?;
+    #[test]
+    fn from_instruction_bytes_accepts_only_canonical_enabled_values() {
+        #[repr(C, align(8))]
+        struct AlignedData([u8; ToggleSubAccountV1Args::LEN + 2]);
+
+        let args = ToggleSubAccountV1Args::new(7, 3, false);
+        let mut data = AlignedData([0; ToggleSubAccountV1Args::LEN + 2]);
+        data.0[..ToggleSubAccountV1Args::LEN].copy_from_slice(args.into_bytes().unwrap());
+        data.0[ToggleSubAccountV1Args::LEN..].copy_from_slice(&[9, 8]);
+
+        for enabled in 0..=u8::MAX {
+            data.0[core::mem::offset_of!(ToggleSubAccountV1Args, enabled)] = enabled;
+            let result = ToggleSubAccountV1::from_instruction_bytes(&data.0);
+            match enabled {
+                0 | 1 => {
+                    let parsed = result.unwrap();
+                    assert_eq!(parsed.args.enabled, enabled == 1);
+                    assert_eq!(parsed.args.role_id, 7);
+                    assert_eq!(parsed.args.auth_role_id, 3);
+                    assert_eq!(parsed.authority_payload, &[9, 8]);
+                    assert_eq!(parsed.data_payload, &data.0[..ToggleSubAccountV1Args::LEN]);
+                },
+                _ => assert!(matches!(result, Err(ProgramError::InvalidInstructionData))),
+            }
+        }
     }
-    Ok(())
+
+    #[test]
+    fn from_instruction_bytes_rejects_short_data() {
+        let args = ToggleSubAccountV1Args::new(7, 3, false);
+        let data = args.into_bytes().unwrap();
+        for len in 0..ToggleSubAccountV1Args::LEN {
+            assert!(matches!(
+                ToggleSubAccountV1::from_instruction_bytes(&data[..len]),
+                Err(ProgramError::Custom(code))
+                    if code == SwigError::InvalidInstructionDataTooShort as u32
+            ));
+        }
+    }
 }

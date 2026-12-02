@@ -12,8 +12,8 @@ swig-assertions = { path = "../assertions" }
 crate-type = ["cdylib", "lib"]
 
 [dev-dependencies]
-litesvm = "0.6.1"
-solana-sdk = "2"
+litesvm.workspace = true
+solana-sdk = "4.0.1"
 
 [features]
 no-entrypoint = []

@@ -1,5 +1,6 @@
 [workspace]
 resolver = "2"
+default-members = ["program", "test-program-authority"]
 members = [
   "program",
   "interface",
@@ -7,16 +8,19 @@ members = [
   "state",
   "assertions",
   "no-padding",
-  "rust-sdk",
   "cli",
   "test-program-authority",
   "slippage-oracle",
 ]
 
 [workspace.package]
-version = "1.4.0"
+version = "3.0.0"
 authors = ["SWIG Team"]
 documentation = "https://build.onswig.com"
+
+[workspace.dependencies]
+litesvm = { version = "=0.16.0", features = ["precompiles"] }
+litesvm-token = "=0.16.0"
 
 [workspace.lints.rust]
 unused_imports = "allow"
