@@ -10,6 +10,7 @@ extern crate alloc;
 pub mod all;
 pub mod all_but_manage_authority;
 pub mod close_swig_authority;
+pub mod close_token_account;
 pub mod manage_authority;
 pub mod manage_authorization_locks;
 pub mod program;
@@ -33,6 +34,7 @@ pub mod token_recurring_limit;
 use all::All;
 use all_but_manage_authority::AllButManageAuthority;
 use close_swig_authority::CloseSwigAuthority;
+use close_token_account::CloseTokenAccount;
 use manage_authority::ManageAuthority;
 use manage_authorization_locks::ManageAuthorizationLocks;
 use no_padding::NoPadding;
@@ -193,6 +195,9 @@ pub enum Permission {
     SubAccountV2Toggle = 26,
     /// Permission to create bounded authorization locks and release own locks
     ManageAuthorizationLocks = 27,
+    /// Permission to close token accounts, subject to spending and destination
+    /// limits, without permission to close the Swig account.
+    CloseTokenAccount = 28,
 }
 
 impl TryFrom<u16> for Permission {
@@ -202,7 +207,7 @@ impl TryFrom<u16> for Permission {
     fn try_from(value: u16) -> Result<Self, Self::Error> {
         match value {
             // SAFETY: `value` is guaranteed to be in the range of the enum variants.
-            0..=27 => Ok(unsafe { core::mem::transmute::<u16, Permission>(value) }),
+            0..=28 => Ok(unsafe { core::mem::transmute::<u16, Permission>(value) }),
             _ => Err(SwigStateError::PermissionLoadError.into()),
         }
     }
@@ -245,6 +250,7 @@ impl Permission {
                 TokenRecurringDestinationLimit::REPEATABLE
             },
             Permission::CloseSwigAuthority => CloseSwigAuthority::REPEATABLE,
+            Permission::CloseTokenAccount => CloseTokenAccount::REPEATABLE,
             Permission::ReplaceAuthority => ReplaceAuthority::REPEATABLE,
             Permission::SubAccountV2Create => SubAccountV2Create::REPEATABLE,
             Permission::SubAccountV2All => SubAccountV2All::REPEATABLE,
@@ -327,6 +333,7 @@ impl ActionLoader {
             Permission::ProgramCurated => ProgramCurated::valid_layout(data),
             Permission::AllButManageAuthority => AllButManageAuthority::valid_layout(data),
             Permission::CloseSwigAuthority => CloseSwigAuthority::valid_layout(data),
+            Permission::CloseTokenAccount => CloseTokenAccount::valid_layout(data),
             Permission::ReplaceAuthority => ReplaceAuthority::valid_layout(data),
             Permission::TokenDestinationLimit => TokenDestinationLimit::valid_layout(data),
             Permission::TokenRecurringDestinationLimit => {
