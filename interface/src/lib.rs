@@ -5402,7 +5402,7 @@ impl RemoveAuthorizationLockV1Instruction {
 }
 
 #[cfg(test)]
-mod tests {
+mod program_exec_builder_tests {
     use super::*;
     use solana_sdk::sysvar::instructions::ID as INSTRUCTIONS_SYSVAR_ID;
 
