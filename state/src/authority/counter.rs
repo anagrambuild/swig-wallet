@@ -110,8 +110,13 @@ pub fn authenticate_role<'a>(
                 .authenticate_session(accounts, authority_payload, data_payload, slot)?;
             None
         } else {
-            role.authority
-                .authenticate(accounts, authority_payload, data_payload, slot)?;
+            role.authority.authenticate_with_role_id(
+                role_id,
+                accounts,
+                authority_payload,
+                data_payload,
+                slot,
+            )?;
             SecpCounter::from_role(&role)?
         }
     };

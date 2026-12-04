@@ -148,7 +148,19 @@ impl AuthorityInfo for WinternitzAuthority {
         data_payload: &[u8],
         slot: u64,
     ) -> Result<(), ProgramError> {
+        self.authenticate_with_role_id(0, account_infos, authority_payload, data_payload, slot)
+    }
+
+    fn authenticate_with_role_id(
+        &mut self,
+        role_id: u32,
+        account_infos: &[AccountInfo],
+        authority_payload: &[u8],
+        data_payload: &[u8],
+        slot: u64,
+    ) -> Result<(), ProgramError> {
         winternitz_authenticate(
+            role_id,
             &mut self.public_key,
             authority_payload,
             data_payload,
@@ -276,7 +288,19 @@ impl AuthorityInfo for WinternitzSessionAuthority {
         data_payload: &[u8],
         slot: u64,
     ) -> Result<(), ProgramError> {
+        self.authenticate_with_role_id(0, account_infos, authority_payload, data_payload, slot)
+    }
+
+    fn authenticate_with_role_id(
+        &mut self,
+        role_id: u32,
+        account_infos: &[AccountInfo],
+        authority_payload: &[u8],
+        data_payload: &[u8],
+        slot: u64,
+    ) -> Result<(), ProgramError> {
         winternitz_authenticate(
+            role_id,
             &mut self.public_key,
             authority_payload,
             data_payload,
@@ -287,6 +311,7 @@ impl AuthorityInfo for WinternitzSessionAuthority {
 }
 
 fn winternitz_authenticate(
+    role_id: u32,
     current_public_key: &mut [u8; WINTERNITZ_PUBKEY_LEN],
     authority_payload: &[u8],
     data_payload: &[u8],
@@ -317,6 +342,7 @@ fn winternitz_authenticate(
 
     let digest = hash_pq_payload(
         WINTERNITZ_DOMAIN,
+        role_id,
         data_payload,
         account_infos,
         authority_slot,

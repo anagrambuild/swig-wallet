@@ -145,7 +145,19 @@ impl AuthorityInfo for MlDsa44Authority {
         data_payload: &[u8],
         slot: u64,
     ) -> Result<(), ProgramError> {
+        self.authenticate_with_role_id(0, account_infos, authority_payload, data_payload, slot)
+    }
+
+    fn authenticate_with_role_id(
+        &mut self,
+        role_id: u32,
+        account_infos: &[AccountInfo],
+        authority_payload: &[u8],
+        data_payload: &[u8],
+        slot: u64,
+    ) -> Result<(), ProgramError> {
         mldsa44_authenticate(
+            role_id,
             &self.public_key,
             &mut self.signature_odometer,
             authority_payload,
@@ -277,7 +289,19 @@ impl AuthorityInfo for MlDsa44SessionAuthority {
         data_payload: &[u8],
         slot: u64,
     ) -> Result<(), ProgramError> {
+        self.authenticate_with_role_id(0, account_infos, authority_payload, data_payload, slot)
+    }
+
+    fn authenticate_with_role_id(
+        &mut self,
+        role_id: u32,
+        account_infos: &[AccountInfo],
+        authority_payload: &[u8],
+        data_payload: &[u8],
+        slot: u64,
+    ) -> Result<(), ProgramError> {
         mldsa44_authenticate(
+            role_id,
             &self.public_key,
             &mut self.signature_odometer,
             authority_payload,
@@ -289,6 +313,7 @@ impl AuthorityInfo for MlDsa44SessionAuthority {
 }
 
 fn mldsa44_authenticate(
+    role_id: u32,
     public_key: &[u8; MLDSA44_PUBKEY_LEN],
     signature_odometer: &mut u32,
     authority_payload: &[u8],
@@ -324,6 +349,7 @@ fn mldsa44_authenticate(
 
     let digest = hash_pq_payload(
         MLDSA44_DOMAIN,
+        role_id,
         data_payload,
         account_infos,
         authority_slot,

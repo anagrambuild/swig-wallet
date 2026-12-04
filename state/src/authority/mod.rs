@@ -121,6 +121,21 @@ pub trait AuthorityInfo {
         data_payload: &[u8],
         slot: u64,
     ) -> Result<(), ProgramError>;
+
+    /// Authenticates a standard (non-session) operation with the authenticated role's ID.
+    ///
+    /// Authorities that bind `role_id` into their signing digest (such as post-quantum
+    /// authorities) override this method.
+    fn authenticate_with_role_id(
+        &mut self,
+        _role_id: u32,
+        account_infos: &[AccountInfo],
+        authority_payload: &[u8],
+        data_payload: &[u8],
+        slot: u64,
+    ) -> Result<(), ProgramError> {
+        self.authenticate(account_infos, authority_payload, data_payload, slot)
+    }
 }
 
 /// Represents different types of authorities supported by the system.

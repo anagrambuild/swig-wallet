@@ -61,9 +61,10 @@ pub fn validate_slot_age(
 }
 
 /// Computes a domain-separated 32-byte SHA-256 digest over:
-/// `domain || data_payload || serialized_accounts || authority_slot_le || extra`.
+/// `domain || role_id_le || data_payload || serialized_accounts || authority_slot_le || extra`.
 pub fn hash_pq_payload(
     domain: &[u8],
+    role_id: u32,
     data_payload: &[u8],
     account_infos: &[AccountInfo],
     authority_slot: u64,
@@ -81,9 +82,11 @@ pub fn hash_pq_payload(
         cursor = end;
     }
 
+    let role_id_bytes = role_id.to_le_bytes();
     let slot_bytes = authority_slot.to_le_bytes();
     let slices: &[&[u8]] = &[
         domain,
+        &role_id_bytes,
         data_payload,
         &accounts_buf[..cursor],
         &slot_bytes,

@@ -40,11 +40,13 @@ fn test_falcon512_authority_auth_and_replay_protection() {
     assert!(auth.match_data(pk_bytes));
     assert_eq!(auth.signature_odometer(), Some(0));
 
+    let role_id = 7u32;
     let slot = 1_000u64;
     let counter = 1u32;
     let data_payload = b"test-falcon-payload";
     let digest = hash_pq_payload(
         FALCON512_DOMAIN,
+        role_id,
         data_payload,
         &[],
         slot,
@@ -60,20 +62,26 @@ fn test_falcon512_authority_auth_and_replay_protection() {
     authority_payload.extend_from_slice(&counter.to_le_bytes());
     authority_payload.extend_from_slice(&padded_sig);
 
+    // Wrong role_id must fail.
+    assert!(auth
+        .authenticate_with_role_id(role_id + 1, &[], &authority_payload, data_payload, slot + 10)
+        .is_err());
+
     // Valid authentication succeeds and increments odometer.
-    auth.authenticate(&[], &authority_payload, data_payload, slot + 10)
+    auth.authenticate_with_role_id(role_id, &[], &authority_payload, data_payload, slot + 10)
         .expect("valid falcon512 signature should succeed");
     assert_eq!(auth.signature_odometer(), Some(1));
 
     // Replaying the same payload fails.
     assert!(auth
-        .authenticate(&[], &authority_payload, data_payload, slot + 10)
+        .authenticate_with_role_id(role_id, &[], &authority_payload, data_payload, slot + 10)
         .is_err());
 
     // Expired slot fails.
     let counter2 = 2u32;
     let digest2 = hash_pq_payload(
         FALCON512_DOMAIN,
+        role_id,
         data_payload,
         &[],
         slot,
@@ -88,7 +96,7 @@ fn test_falcon512_authority_auth_and_replay_protection() {
     payload2.extend_from_slice(&counter2.to_le_bytes());
     payload2.extend_from_slice(&padded_sig2);
     assert!(auth
-        .authenticate(&[], &payload2, data_payload, slot + 5_000)
+        .authenticate_with_role_id(role_id, &[], &payload2, data_payload, slot + 5_000)
         .is_err());
 }
 
@@ -125,9 +133,10 @@ fn test_winternitz_authority_rotate_on_sign() {
     assert!(auth.match_data(&pk1));
 
     // Auth #1: sign with k1, rotate on-chain pubkey to k2.
+    let role_id = 3u32;
     let slot = 500u64;
     let data_payload = b"winternitz-tx-1";
-    let digest1 = hash_pq_payload(WINTERNITZ_DOMAIN, data_payload, &[], slot, &pk2).unwrap();
+    let digest1 = hash_pq_payload(WINTERNITZ_DOMAIN, role_id, data_payload, &[], slot, &pk2).unwrap();
     let sig1 = signer1.sign(&digest1).unwrap();
 
     let mut payload1 = Vec::new();
@@ -135,18 +144,22 @@ fn test_winternitz_authority_rotate_on_sign() {
     payload1.extend_from_slice(&pk2);
     payload1.extend_from_slice(&sig1.to_bytes());
 
-    auth.authenticate(&[], &payload1, data_payload, slot + 5)
+    assert!(auth
+        .authenticate_with_role_id(role_id + 1, &[], &payload1, data_payload, slot + 5)
+        .is_err());
+    auth.authenticate_with_role_id(role_id, &[], &payload1, data_payload, slot + 5)
         .expect("winternitz auth #1 should succeed and rotate");
     assert!(auth.match_data(&pk2));
 
     // Replaying payload1 now fails because on-chain key rotated to pk2.
     assert!(auth
-        .authenticate(&[], &payload1, data_payload, slot + 5)
+        .authenticate_with_role_id(role_id, &[], &payload1, data_payload, slot + 5)
         .is_err());
 
     // Auth #2: sign with k2, rotate on-chain pubkey to k3.
     let data_payload2 = b"winternitz-tx-2";
-    let digest2 = hash_pq_payload(WINTERNITZ_DOMAIN, data_payload2, &[], slot + 10, &pk3).unwrap();
+    let digest2 =
+        hash_pq_payload(WINTERNITZ_DOMAIN, role_id, data_payload2, &[], slot + 10, &pk3).unwrap();
     let sig2 = signer2.sign(&digest2).unwrap();
 
     let mut payload2 = Vec::new();
@@ -154,7 +167,7 @@ fn test_winternitz_authority_rotate_on_sign() {
     payload2.extend_from_slice(&pk3);
     payload2.extend_from_slice(&sig2.to_bytes());
 
-    auth.authenticate(&[], &payload2, data_payload2, slot + 15)
+    auth.authenticate_with_role_id(role_id, &[], &payload2, data_payload2, slot + 15)
         .expect("winternitz auth #2 should succeed and rotate to k3");
     assert!(auth.match_data(&pk3));
 }
@@ -172,31 +185,37 @@ fn test_xmss_authority_leaf_bitmap_and_replay_protection() {
     assert!(auth.match_data(&pk));
 
     // Leaf 0
+    let role_id = 4u32;
     let slot = 100u64;
     let msg1 = b"xmss-msg-1";
-    let digest1 = hash_pq_payload(XMSS_DOMAIN, msg1, &[], slot, &[]).unwrap();
+    let digest1 = hash_pq_payload(XMSS_DOMAIN, role_id, msg1, &[], slot, &[]).unwrap();
     let sig1 = signer.sign(&digest1).unwrap();
 
     let mut payload1 = Vec::new();
     payload1.extend_from_slice(&slot.to_le_bytes());
     payload1.extend_from_slice(&sig1.to_bytes());
 
-    auth.authenticate(&[], &payload1, msg1, slot + 1)
+    assert!(auth
+        .authenticate_with_role_id(role_id + 1, &[], &payload1, msg1, slot + 1)
+        .is_err());
+    auth.authenticate_with_role_id(role_id, &[], &payload1, msg1, slot + 1)
         .expect("xmss leaf 0 should succeed");
 
     // Replaying leaf 0 must fail.
-    assert!(auth.authenticate(&[], &payload1, msg1, slot + 1).is_err());
+    assert!(auth
+        .authenticate_with_role_id(role_id, &[], &payload1, msg1, slot + 1)
+        .is_err());
 
     // Leaf 1 succeeds.
     let msg2 = b"xmss-msg-2";
-    let digest2 = hash_pq_payload(XMSS_DOMAIN, msg2, &[], slot + 2, &[]).unwrap();
+    let digest2 = hash_pq_payload(XMSS_DOMAIN, role_id, msg2, &[], slot + 2, &[]).unwrap();
     let sig2 = signer.sign(&digest2).unwrap();
 
     let mut payload2 = Vec::new();
     payload2.extend_from_slice(&(slot + 2).to_le_bytes());
     payload2.extend_from_slice(&sig2.to_bytes());
 
-    auth.authenticate(&[], &payload2, msg2, slot + 3)
+    auth.authenticate_with_role_id(role_id, &[], &payload2, msg2, slot + 3)
         .expect("xmss leaf 1 should succeed");
 }
 
@@ -213,11 +232,13 @@ fn test_mldsa44_authority_auth_and_replay_protection() {
     assert!(auth.match_data(&pk_bytes));
     assert_eq!(auth.signature_odometer(), Some(0));
 
+    let role_id = 9u32;
     let slot = 2_000u64;
     let counter = 1u32;
     let data_payload = b"mldsa44-payload";
     let digest = hash_pq_payload(
         MLDSA44_DOMAIN,
+        role_id,
         data_payload,
         &[],
         slot,
@@ -233,13 +254,16 @@ fn test_mldsa44_authority_auth_and_replay_protection() {
     authority_payload.extend_from_slice(&counter.to_le_bytes());
     authority_payload.extend_from_slice(&sig);
 
-    auth.authenticate(&[], &authority_payload, data_payload, slot + 10)
+    assert!(auth
+        .authenticate_with_role_id(role_id + 1, &[], &authority_payload, data_payload, slot + 10)
+        .is_err());
+    auth.authenticate_with_role_id(role_id, &[], &authority_payload, data_payload, slot + 10)
         .expect("valid ml-dsa-44 signature should succeed");
     assert_eq!(auth.signature_odometer(), Some(1));
 
     // Replaying the same payload fails.
     assert!(auth
-        .authenticate(&[], &authority_payload, data_payload, slot + 10)
+        .authenticate_with_role_id(role_id, &[], &authority_payload, data_payload, slot + 10)
         .is_err());
 
     // Session authority creation sanity check.
