@@ -23,8 +23,12 @@ use swig_state::{
     action::{all::All, manage_authority::ManageAuthority, replace_authority::ReplaceAuthority},
     authority::{
         ed25519::{ED25519Authority, Ed25519SessionAuthority},
+        falcon512::{prepare_into_storage, Falcon512Authority, Falcon512SessionAuthority},
+        mldsa44::{MlDsa44Authority, MlDsa44SessionAuthority},
         secp256k1::{compress, Secp256k1Authority, Secp256k1SessionAuthority},
         secp256r1::{Secp256r1Authority, Secp256r1SessionAuthority},
+        winternitz::{WinternitzAuthority, WinternitzSessionAuthority, WINTERNITZ_PUBKEY_LEN},
+        xmss::{XmssAuthority, XmssSessionAuthority, XMSS_PUBKEY_LEN},
         AuthorityType,
     },
     role::Position,
@@ -233,6 +237,14 @@ fn replace_target_signer(
                     | AuthorityType::Secp256k1Session
                     | AuthorityType::Secp256r1
                     | AuthorityType::Secp256r1Session
+                    | AuthorityType::Falcon512
+                    | AuthorityType::Falcon512Session
+                    | AuthorityType::Winternitz
+                    | AuthorityType::WinternitzSession
+                    | AuthorityType::Xmss
+                    | AuthorityType::XmssSession
+                    | AuthorityType::MlDsa44
+                    | AuthorityType::MlDsa44Session
             ) {
                 return Err(SwigError::UnsupportedReplaceAuthorityType.into());
             }
@@ -244,6 +256,18 @@ fn replace_target_signer(
                 },
                 AuthorityType::Secp256r1 | AuthorityType::Secp256r1Session => {
                     new_authority.len() == 33
+                },
+                AuthorityType::Falcon512 | AuthorityType::Falcon512Session => {
+                    matches!(new_authority.len(), 897 | 1024)
+                },
+                AuthorityType::Winternitz | AuthorityType::WinternitzSession => {
+                    new_authority.len() == WINTERNITZ_PUBKEY_LEN
+                },
+                AuthorityType::Xmss | AuthorityType::XmssSession => {
+                    new_authority.len() == XMSS_PUBKEY_LEN
+                },
+                AuthorityType::MlDsa44 | AuthorityType::MlDsa44Session => {
+                    new_authority.len() == 1312
                 },
                 _ => unreachable!(),
             };
@@ -414,6 +438,194 @@ fn replace_target_signer(
                     reject_same_signer(&authority.public_key, &new_signer)?;
                     authority.public_key = new_signer;
                     authority.signature_odometer = inherited_counter;
+                    authority.session_key = [0; 32];
+                    authority.current_session_expiration = 0;
+                },
+                AuthorityType::Falcon512 => {
+                    let mut new_prepared = [0u8; 1024];
+                    prepare_into_storage(new_authority, &mut new_prepared)?;
+                    let authority_end = authority_start + Falcon512Authority::LEN;
+                    let authority = unsafe {
+                        Falcon512Authority::load_mut_unchecked(
+                            &mut swig_roles[authority_start..authority_end],
+                        )?
+                    };
+                    verify_program_exec_replacement_proof(
+                        program_exec_proof,
+                        swig_key,
+                        acting_role_id,
+                        target_role_id,
+                        target_signer_type,
+                        &authority.prepared_pubkey,
+                        &new_prepared,
+                    )?;
+                    reject_same_signer(&authority.prepared_pubkey, &new_prepared)?;
+                    authority.prepared_pubkey = new_prepared;
+                    authority.signature_odometer = 0;
+                },
+                AuthorityType::Falcon512Session => {
+                    let mut new_prepared = [0u8; 1024];
+                    prepare_into_storage(new_authority, &mut new_prepared)?;
+                    let authority_end = authority_start + Falcon512SessionAuthority::LEN;
+                    let authority = unsafe {
+                        Falcon512SessionAuthority::load_mut_unchecked(
+                            &mut swig_roles[authority_start..authority_end],
+                        )?
+                    };
+                    verify_program_exec_replacement_proof(
+                        program_exec_proof,
+                        swig_key,
+                        acting_role_id,
+                        target_role_id,
+                        target_signer_type,
+                        &authority.prepared_pubkey,
+                        &new_prepared,
+                    )?;
+                    reject_same_signer(&authority.prepared_pubkey, &new_prepared)?;
+                    authority.prepared_pubkey = new_prepared;
+                    authority.signature_odometer = 0;
+                    authority.session_key = [0; 32];
+                    authority.current_session_expiration = 0;
+                },
+                AuthorityType::Winternitz => {
+                    let new_signer: [u8; WINTERNITZ_PUBKEY_LEN] = new_authority
+                        .try_into()
+                        .map_err(|_| SwigError::ReplaceAuthorityInvalidSignerLength)?;
+                    let authority_end = authority_start + WinternitzAuthority::LEN;
+                    let authority = unsafe {
+                        WinternitzAuthority::load_mut_unchecked(
+                            &mut swig_roles[authority_start..authority_end],
+                        )?
+                    };
+                    verify_program_exec_replacement_proof(
+                        program_exec_proof,
+                        swig_key,
+                        acting_role_id,
+                        target_role_id,
+                        target_signer_type,
+                        &authority.public_key,
+                        &new_signer,
+                    )?;
+                    reject_same_signer(&authority.public_key, &new_signer)?;
+                    authority.public_key = new_signer;
+                },
+                AuthorityType::WinternitzSession => {
+                    let new_signer: [u8; WINTERNITZ_PUBKEY_LEN] = new_authority
+                        .try_into()
+                        .map_err(|_| SwigError::ReplaceAuthorityInvalidSignerLength)?;
+                    let authority_end = authority_start + WinternitzSessionAuthority::LEN;
+                    let authority = unsafe {
+                        WinternitzSessionAuthority::load_mut_unchecked(
+                            &mut swig_roles[authority_start..authority_end],
+                        )?
+                    };
+                    verify_program_exec_replacement_proof(
+                        program_exec_proof,
+                        swig_key,
+                        acting_role_id,
+                        target_role_id,
+                        target_signer_type,
+                        &authority.public_key,
+                        &new_signer,
+                    )?;
+                    reject_same_signer(&authority.public_key, &new_signer)?;
+                    authority.public_key = new_signer;
+                    authority.session_key = [0; 32];
+                    authority.current_session_expiration = 0;
+                },
+                AuthorityType::Xmss => {
+                    let new_signer: [u8; XMSS_PUBKEY_LEN] = new_authority
+                        .try_into()
+                        .map_err(|_| SwigError::ReplaceAuthorityInvalidSignerLength)?;
+                    let authority_end = authority_start + XmssAuthority::LEN;
+                    let authority = unsafe {
+                        XmssAuthority::load_mut_unchecked(
+                            &mut swig_roles[authority_start..authority_end],
+                        )?
+                    };
+                    verify_program_exec_replacement_proof(
+                        program_exec_proof,
+                        swig_key,
+                        acting_role_id,
+                        target_role_id,
+                        target_signer_type,
+                        &authority.public_key,
+                        &new_signer,
+                    )?;
+                    reject_same_signer(&authority.public_key, &new_signer)?;
+                    authority.public_key = new_signer;
+                    authority.used_leaves = [0; 32];
+                },
+                AuthorityType::XmssSession => {
+                    let new_signer: [u8; XMSS_PUBKEY_LEN] = new_authority
+                        .try_into()
+                        .map_err(|_| SwigError::ReplaceAuthorityInvalidSignerLength)?;
+                    let authority_end = authority_start + XmssSessionAuthority::LEN;
+                    let authority = unsafe {
+                        XmssSessionAuthority::load_mut_unchecked(
+                            &mut swig_roles[authority_start..authority_end],
+                        )?
+                    };
+                    verify_program_exec_replacement_proof(
+                        program_exec_proof,
+                        swig_key,
+                        acting_role_id,
+                        target_role_id,
+                        target_signer_type,
+                        &authority.public_key,
+                        &new_signer,
+                    )?;
+                    reject_same_signer(&authority.public_key, &new_signer)?;
+                    authority.public_key = new_signer;
+                    authority.used_leaves = [0; 32];
+                    authority.session_key = [0; 32];
+                    authority.current_session_expiration = 0;
+                },
+                AuthorityType::MlDsa44 => {
+                    let new_signer: [u8; 1312] = new_authority
+                        .try_into()
+                        .map_err(|_| SwigError::ReplaceAuthorityInvalidSignerLength)?;
+                    let authority_end = authority_start + MlDsa44Authority::LEN;
+                    let authority = unsafe {
+                        MlDsa44Authority::load_mut_unchecked(
+                            &mut swig_roles[authority_start..authority_end],
+                        )?
+                    };
+                    verify_program_exec_replacement_proof(
+                        program_exec_proof,
+                        swig_key,
+                        acting_role_id,
+                        target_role_id,
+                        target_signer_type,
+                        &authority.public_key,
+                        &new_signer,
+                    )?;
+                    reject_same_signer(&authority.public_key, &new_signer)?;
+                    authority.public_key = new_signer;
+                    authority.signature_odometer = 0;
+                },
+                AuthorityType::MlDsa44Session => {
+                    let new_signer: [u8; 1312] = new_authority
+                        .try_into()
+                        .map_err(|_| SwigError::ReplaceAuthorityInvalidSignerLength)?;
+                    let authority_end = authority_start + MlDsa44SessionAuthority::LEN;
+                    let authority = unsafe {
+                        MlDsa44SessionAuthority::load_mut_unchecked(
+                            &mut swig_roles[authority_start..authority_end],
+                        )?
+                    };
+                    verify_program_exec_replacement_proof(
+                        program_exec_proof,
+                        swig_key,
+                        acting_role_id,
+                        target_role_id,
+                        target_signer_type,
+                        &authority.public_key,
+                        &new_signer,
+                    )?;
+                    reject_same_signer(&authority.public_key, &new_signer)?;
+                    authority.public_key = new_signer;
+                    authority.signature_odometer = 0;
                     authority.session_key = [0; 32];
                     authority.current_session_expiration = 0;
                 },

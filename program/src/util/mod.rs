@@ -287,9 +287,15 @@ pub unsafe fn build_restricted_keys<'a>(
     all_accounts: &'a [AccountInfo],
     restricted_keys_storage: &'a mut [MaybeUninit<&'a Pubkey>; 2],
 ) -> Result<&'a [&'a Pubkey], ProgramError> {
-    if role.position.authority_type()? == AuthorityType::Secp256k1
-        || role.position.authority_type()? == AuthorityType::Secp256r1
-    {
+    if matches!(
+        role.position.authority_type()?,
+        AuthorityType::Secp256k1
+            | AuthorityType::Secp256r1
+            | AuthorityType::Falcon512
+            | AuthorityType::Winternitz
+            | AuthorityType::Xmss
+            | AuthorityType::MlDsa44
+    ) {
         restricted_keys_storage[0].write(payer_key);
         Ok(core::slice::from_raw_parts(
             restricted_keys_storage.as_ptr() as _,

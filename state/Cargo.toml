@@ -16,6 +16,13 @@ no-padding = { package = "swig-no-padding", path = "../no-padding", version = "3
 libsecp256k1 = { version = "0.7.2", default-features = false }
 solana-curve25519 = "3.1.11"
 p256 = { version = "0.13.2", default-features = false, features = ["arithmetic"] }
+solana-falcon512 = "0.2.1"
+solana-winternitz = "0.3.0"
+solana-xmss = "0.1.0"
+solana-ml-dsa = "0.1.0"
+
+[target.'cfg(not(target_os = "solana"))'.dependencies]
+sha2 = { version = "0.10.8", default-features = false }
 
 [target.'cfg(not(feature = "static_syscalls"))'.dependencies]
 murmur3 = "0.5.2"
@@ -27,6 +34,12 @@ hex = "0.4.3"
 openssl = { version = "0.10.72", features = ["vendored"] }
 agave-precompiles = "3.1.11"
 solana-secp256r1-program = "3.0.0"
+pqcrypto-falcon = "0.4"
+pqcrypto-traits = "0.3"
+fips204 = "0.4"
+solana-winternitz = { version = "0.3.0", features = ["sign"] }
+solana-xmss = { version = "0.1.0", features = ["sign"] }
+tempfile = "3"
 
 [lints.clippy]
 unexpected_cfgs = "allow"

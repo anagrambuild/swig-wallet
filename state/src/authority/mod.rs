@@ -7,17 +7,26 @@
 
 pub mod counter;
 pub mod ed25519;
+pub mod falcon512;
+pub mod mldsa44;
+pub mod pq;
 pub mod programexec;
 pub mod secp256k1;
 pub mod secp256r1;
+pub mod winternitz;
+pub mod xmss;
 
 use std::any::Any;
 
 use ed25519::{ED25519Authority, Ed25519SessionAuthority};
+use falcon512::{Falcon512Authority, Falcon512SessionAuthority};
+use mldsa44::{MlDsa44Authority, MlDsa44SessionAuthority};
 use pinocchio::{account_info::AccountInfo, program_error::ProgramError};
 use programexec::{session::ProgramExecSessionAuthority, ProgramExecAuthority};
 use secp256k1::{Secp256k1Authority, Secp256k1SessionAuthority};
 use secp256r1::{Secp256r1Authority, Secp256r1SessionAuthority};
+use winternitz::{WinternitzAuthority, WinternitzSessionAuthority};
+use xmss::{XmssAuthority, XmssSessionAuthority};
 
 use crate::{IntoBytes, SwigAuthenticateError, Transmutable, TransmutableMut};
 
@@ -112,6 +121,21 @@ pub trait AuthorityInfo {
         data_payload: &[u8],
         slot: u64,
     ) -> Result<(), ProgramError>;
+
+    /// Authenticates a standard (non-session) operation with the authenticated role's ID.
+    ///
+    /// Authorities that bind `role_id` into their signing digest (such as post-quantum
+    /// authorities) override this method.
+    fn authenticate_with_role_id(
+        &mut self,
+        _role_id: u32,
+        account_infos: &[AccountInfo],
+        authority_payload: &[u8],
+        data_payload: &[u8],
+        slot: u64,
+    ) -> Result<(), ProgramError> {
+        self.authenticate(account_infos, authority_payload, data_payload, slot)
+    }
 }
 
 /// Represents different types of authorities supported by the system.
@@ -136,6 +160,22 @@ pub enum AuthorityType {
     ProgramExec,
     /// Session-based Program execution authority
     ProgramExecSession,
+    /// Post-quantum Falcon-512 authority
+    Falcon512,
+    /// Session-based post-quantum Falcon-512 authority
+    Falcon512Session,
+    /// Post-quantum Winternitz (WOTS) authority with rotate-on-sign
+    Winternitz,
+    /// Session-based post-quantum Winternitz (WOTS) authority
+    WinternitzSession,
+    /// Post-quantum XMSS (256-leaf) authority
+    Xmss,
+    /// Session-based post-quantum XMSS (256-leaf) authority
+    XmssSession,
+    /// Post-quantum ML-DSA-44 (FIPS 204) authority
+    MlDsa44,
+    /// Session-based post-quantum ML-DSA-44 (FIPS 204) authority
+    MlDsa44Session,
 }
 
 impl TryFrom<u16> for AuthorityType {
@@ -153,6 +193,14 @@ impl TryFrom<u16> for AuthorityType {
             6 => Ok(AuthorityType::Secp256r1Session),
             7 => Ok(AuthorityType::ProgramExec),
             8 => Ok(AuthorityType::ProgramExecSession),
+            9 => Ok(AuthorityType::Falcon512),
+            10 => Ok(AuthorityType::Falcon512Session),
+            11 => Ok(AuthorityType::Winternitz),
+            12 => Ok(AuthorityType::WinternitzSession),
+            13 => Ok(AuthorityType::Xmss),
+            14 => Ok(AuthorityType::XmssSession),
+            15 => Ok(AuthorityType::MlDsa44),
+            16 => Ok(AuthorityType::MlDsa44Session),
             _ => Err(ProgramError::InvalidInstructionData),
         }
     }
@@ -178,6 +226,14 @@ pub const fn authority_type_to_length(
         AuthorityType::Secp256r1Session => Ok(Secp256r1SessionAuthority::LEN),
         AuthorityType::ProgramExec => Ok(ProgramExecAuthority::LEN),
         AuthorityType::ProgramExecSession => Ok(ProgramExecSessionAuthority::LEN),
+        AuthorityType::Falcon512 => Ok(Falcon512Authority::LEN),
+        AuthorityType::Falcon512Session => Ok(Falcon512SessionAuthority::LEN),
+        AuthorityType::Winternitz => Ok(WinternitzAuthority::LEN),
+        AuthorityType::WinternitzSession => Ok(WinternitzSessionAuthority::LEN),
+        AuthorityType::Xmss => Ok(XmssAuthority::LEN),
+        AuthorityType::XmssSession => Ok(XmssSessionAuthority::LEN),
+        AuthorityType::MlDsa44 => Ok(MlDsa44Authority::LEN),
+        AuthorityType::MlDsa44Session => Ok(MlDsa44SessionAuthority::LEN),
         _ => Err(ProgramError::InvalidInstructionData),
     }
 }

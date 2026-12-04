@@ -40,11 +40,21 @@ pub struct SecpCounter {
 impl SecpCounter {
     #[inline(always)]
     pub fn from_role(role: &RoleMut<'_>) -> Result<Option<Self>, ProgramError> {
+        let authority_type = role.position.authority_type()?;
+        if !matches!(
+            authority_type,
+            AuthorityType::Secp256k1
+                | AuthorityType::Secp256k1Session
+                | AuthorityType::Secp256r1
+                | AuthorityType::Secp256r1Session
+        ) {
+            return Ok(None);
+        }
         let Some(counter) = role.authority.signature_odometer() else {
             return Ok(None);
         };
         Ok(Some(Self {
-            authority_type: role.authority.authority_type(),
+            authority_type,
             public_key: role
                 .authority
                 .identity()?
@@ -100,8 +110,18 @@ pub fn authenticate_role<'a>(
                 .authenticate_session(accounts, authority_payload, data_payload, slot)?;
             None
         } else {
-            role.authority
-                .authenticate(accounts, authority_payload, data_payload, slot)?;
+            if role.position.authority_type >= AuthorityType::Falcon512 as u16 {
+                role.authority.authenticate_with_role_id(
+                    role_id,
+                    accounts,
+                    authority_payload,
+                    data_payload,
+                    slot,
+                )?;
+            } else {
+                role.authority
+                    .authenticate(accounts, authority_payload, data_payload, slot)?;
+            }
             SecpCounter::from_role(&role)?
         }
     };
