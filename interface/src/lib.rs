@@ -1,7 +1,8 @@
-mod authority;
+pub mod authority;
 mod replace_authority;
 pub mod reservation;
 
+pub use authority::pq;
 pub use replace_authority::ReplaceAuthorityInstruction;
 use solana_sdk::{
     instruction::{AccountMeta, Instruction},

@@ -40,11 +40,21 @@ pub struct SecpCounter {
 impl SecpCounter {
     #[inline(always)]
     pub fn from_role(role: &RoleMut<'_>) -> Result<Option<Self>, ProgramError> {
+        let authority_type = role.authority.authority_type();
+        if !matches!(
+            authority_type,
+            AuthorityType::Secp256k1
+                | AuthorityType::Secp256k1Session
+                | AuthorityType::Secp256r1
+                | AuthorityType::Secp256r1Session
+        ) {
+            return Ok(None);
+        }
         let Some(counter) = role.authority.signature_odometer() else {
             return Ok(None);
         };
         Ok(Some(Self {
-            authority_type: role.authority.authority_type(),
+            authority_type,
             public_key: role
                 .authority
                 .identity()?

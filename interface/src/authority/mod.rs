@@ -1,3 +1,4 @@
+pub mod pq;
 pub(crate) mod secp256k1;
 pub(crate) mod secp256r1;
 
