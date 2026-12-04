@@ -42,16 +42,15 @@ fn compare_sign_v2_role_compute_units() {
         token_limit_destination
     );
 
-    // Authorization locks, paired limits and per-CPI destination enforcement.
-    // Restricted ceilings equal the approved measurements from the pinned SBPF v3
-    // release build at e786993, CI run 42046809735. No additional margin is added.
-    // All retains its existing authorization-lock ceiling.
+    // Post-quantum authorities (AuthorityType 9..=16): ceilings updated to the
+    // exact measurements from the pinned SBPF v3 release build at bbf07e8,
+    // CI run 47395467445. No additional margin is added.
     for (path, actual, baseline) in [
-        ("All", all, 5_080),
-        ("SOL limit", sol_limit, 6_371),
-        ("SOL destination limit", sol_limit_destination, 6_775),
-        ("Token limit", token_limit, 7_475),
-        ("Token destination limit", token_limit_destination, 8_006),
+        ("All", all, 5_137),
+        ("SOL limit", sol_limit, 6_434),
+        ("SOL destination limit", sol_limit_destination, 6_838),
+        ("Token limit", token_limit, 7_538),
+        ("Token destination limit", token_limit_destination, 8_069),
     ] {
         assert!(
             actual <= baseline,
