@@ -64,7 +64,13 @@ fn test_falcon512_authority_auth_and_replay_protection() {
 
     // Wrong role_id must fail.
     assert!(auth
-        .authenticate_with_role_id(role_id + 1, &[], &authority_payload, data_payload, slot + 10)
+        .authenticate_with_role_id(
+            role_id + 1,
+            &[],
+            &authority_payload,
+            data_payload,
+            slot + 10
+        )
         .is_err());
 
     // Valid authentication succeeds and increments odometer.
@@ -103,7 +109,8 @@ fn test_falcon512_authority_auth_and_replay_protection() {
 #[test]
 fn test_falcon512_session_authority_lifecycle() {
     let (pk, _sk) = falcon512::keypair();
-    let create = CreateFalcon512SessionAuthority::new(pk.as_bytes().try_into().unwrap(), [1u8; 32], 500);
+    let create =
+        CreateFalcon512SessionAuthority::new(pk.as_bytes().try_into().unwrap(), [1u8; 32], 500);
     let mut buf = vec![0u8; Falcon512SessionAuthority::LEN];
     Falcon512SessionAuthority::set_into_bytes(create.into_bytes().unwrap(), &mut buf).unwrap();
     let auth = unsafe { Falcon512SessionAuthority::load_mut_unchecked(&mut buf).unwrap() };
@@ -136,7 +143,8 @@ fn test_winternitz_authority_rotate_on_sign() {
     let role_id = 3u32;
     let slot = 500u64;
     let data_payload = b"winternitz-tx-1";
-    let digest1 = hash_pq_payload(WINTERNITZ_DOMAIN, role_id, data_payload, &[], slot, &pk2).unwrap();
+    let digest1 =
+        hash_pq_payload(WINTERNITZ_DOMAIN, role_id, data_payload, &[], slot, &pk2).unwrap();
     let sig1 = signer1.sign(&digest1).unwrap();
 
     let mut payload1 = Vec::new();
@@ -158,8 +166,15 @@ fn test_winternitz_authority_rotate_on_sign() {
 
     // Auth #2: sign with k2, rotate on-chain pubkey to k3.
     let data_payload2 = b"winternitz-tx-2";
-    let digest2 =
-        hash_pq_payload(WINTERNITZ_DOMAIN, role_id, data_payload2, &[], slot + 10, &pk3).unwrap();
+    let digest2 = hash_pq_payload(
+        WINTERNITZ_DOMAIN,
+        role_id,
+        data_payload2,
+        &[],
+        slot + 10,
+        &pk3,
+    )
+    .unwrap();
     let sig2 = signer2.sign(&digest2).unwrap();
 
     let mut payload2 = Vec::new();
@@ -255,7 +270,13 @@ fn test_mldsa44_authority_auth_and_replay_protection() {
     authority_payload.extend_from_slice(&sig);
 
     assert!(auth
-        .authenticate_with_role_id(role_id + 1, &[], &authority_payload, data_payload, slot + 10)
+        .authenticate_with_role_id(
+            role_id + 1,
+            &[],
+            &authority_payload,
+            data_payload,
+            slot + 10
+        )
         .is_err());
     auth.authenticate_with_role_id(role_id, &[], &authority_payload, data_payload, slot + 10)
         .expect("valid ml-dsa-44 signature should succeed");
@@ -274,7 +295,13 @@ fn test_mldsa44_authority_auth_and_replay_protection() {
     assert!(sauth.session_based());
 
     let create_w = CreateWinternitzSessionAuthority::new([0u8; 41], [9u8; 32], 1000);
-    assert_eq!(create_w.into_bytes().unwrap().len(), CreateWinternitzSessionAuthority::LEN);
+    assert_eq!(
+        create_w.into_bytes().unwrap().len(),
+        CreateWinternitzSessionAuthority::LEN
+    );
     let create_x = CreateXmssSessionAuthority::new([0u8; 41], [9u8; 32], 1000);
-    assert_eq!(create_x.into_bytes().unwrap().len(), CreateXmssSessionAuthority::LEN);
+    assert_eq!(
+        create_x.into_bytes().unwrap().len(),
+        CreateXmssSessionAuthority::LEN
+    );
 }

@@ -115,7 +115,14 @@ pub fn build_xmss_authority_payload<F>(
 where
     F: FnMut(&[u8; 32]) -> [u8; XMSS_SIG_LEN],
 {
-    let digest = pq_signing_digest(XMSS_DOMAIN, role_id, accounts, signed_data, current_slot, &[])?;
+    let digest = pq_signing_digest(
+        XMSS_DOMAIN,
+        role_id,
+        accounts,
+        signed_data,
+        current_slot,
+        &[],
+    )?;
     let sig = sign_fn(&digest);
 
     let mut payload = Vec::with_capacity(8 + XMSS_SIG_LEN);

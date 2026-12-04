@@ -262,7 +262,11 @@ impl AuthorityInfo for MlDsa44SessionAuthority {
         if authority_payload.is_empty() {
             return Err(SwigAuthenticateError::InvalidAuthorityPayload.into());
         }
-        ed25519_authenticate(account_infos, authority_payload[0] as usize, &self.session_key)
+        ed25519_authenticate(
+            account_infos,
+            authority_payload[0] as usize,
+            &self.session_key,
+        )
     }
 
     fn start_session(
@@ -356,14 +360,17 @@ fn mldsa44_authenticate(
         &counter.to_le_bytes(),
     )?;
 
-    let key = MlDsa44VerifyingKey::<false>::ref_from_bytes(public_key)
-        .map_err(|_| ProgramError::from(SwigAuthenticateError::PermissionDeniedMlDsa44InvalidSignature))?;
+    let key = MlDsa44VerifyingKey::<false>::ref_from_bytes(public_key).map_err(|_| {
+        ProgramError::from(SwigAuthenticateError::PermissionDeniedMlDsa44InvalidSignature)
+    })?;
     let sig_bytes = &authority_payload[12..12 + MLDSA44_SIG_LEN];
-    let sig = MlDsa44Signature::ref_from_bytes(sig_bytes)
-        .map_err(|_| ProgramError::from(SwigAuthenticateError::PermissionDeniedMlDsa44InvalidSignature))?;
+    let sig = MlDsa44Signature::ref_from_bytes(sig_bytes).map_err(|_| {
+        ProgramError::from(SwigAuthenticateError::PermissionDeniedMlDsa44InvalidSignature)
+    })?;
 
-    key.verify(&digest, sig)
-        .map_err(|_| ProgramError::from(SwigAuthenticateError::PermissionDeniedMlDsa44InvalidSignature))?;
+    key.verify(&digest, sig).map_err(|_| {
+        ProgramError::from(SwigAuthenticateError::PermissionDeniedMlDsa44InvalidSignature)
+    })?;
 
     *signature_odometer = counter;
     Ok(())

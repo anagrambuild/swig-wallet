@@ -475,7 +475,8 @@ impl<'a> SwigBuilder<'a> {
             AuthorityType::Falcon512Session => {
                 Falcon512SessionAuthority::set_into_bytes(
                     authority_data,
-                    &mut self.role_buffer[auth_offset..auth_offset + Falcon512SessionAuthority::LEN],
+                    &mut self.role_buffer
+                        [auth_offset..auth_offset + Falcon512SessionAuthority::LEN],
                 )?;
                 Falcon512SessionAuthority::LEN
             },
@@ -798,7 +799,9 @@ impl Swig {
             AuthorityType::ProgramExecSession => unsafe {
                 ProgramExecSessionAuthority::load_mut_unchecked(authority)?
             },
-            AuthorityType::Falcon512 => unsafe { Falcon512Authority::load_mut_unchecked(authority)? },
+            AuthorityType::Falcon512 => unsafe {
+                Falcon512Authority::load_mut_unchecked(authority)?
+            },
             AuthorityType::Falcon512Session => unsafe {
                 Falcon512SessionAuthority::load_mut_unchecked(authority)?
             },

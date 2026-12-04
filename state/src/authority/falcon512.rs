@@ -258,7 +258,11 @@ impl AuthorityInfo for Falcon512SessionAuthority {
         if authority_payload.is_empty() {
             return Err(SwigAuthenticateError::InvalidAuthorityPayload.into());
         }
-        ed25519_authenticate(account_infos, authority_payload[0] as usize, &self.session_key)
+        ed25519_authenticate(
+            account_infos,
+            authority_payload[0] as usize,
+            &self.session_key,
+        )
     }
 
     fn start_session(
@@ -335,10 +339,7 @@ pub fn prepare_into_storage(
     }
 }
 
-fn match_prepared_pubkey(
-    stored: &[u8; FALCON_512_PREPARED_PUBKEY_LEN],
-    data: &[u8],
-) -> bool {
+fn match_prepared_pubkey(stored: &[u8; FALCON_512_PREPARED_PUBKEY_LEN], data: &[u8]) -> bool {
     match data.len() {
         FALCON_512_PREPARED_PUBKEY_LEN => stored.as_slice() == data,
         FALCON_512_PUBKEY_LEN => {
@@ -399,10 +400,13 @@ fn falcon512_authenticate(
     )?;
 
     let prepared = Falcon512PreparedPubkey::<false>::try_from_slice(prepared_pubkey_bytes)
-        .map_err(|_| ProgramError::from(SwigAuthenticateError::PermissionDeniedFalcon512InvalidSignature))?;
+        .map_err(|_| {
+            ProgramError::from(SwigAuthenticateError::PermissionDeniedFalcon512InvalidSignature)
+        })?;
     let sig_bytes = &authority_payload[FALCON512_HEADER_LEN..];
-    let signature = Falcon512Signature::try_from_slice(sig_bytes)
-        .map_err(|_| ProgramError::from(SwigAuthenticateError::PermissionDeniedFalcon512InvalidSignature))?;
+    let signature = Falcon512Signature::try_from_slice(sig_bytes).map_err(|_| {
+        ProgramError::from(SwigAuthenticateError::PermissionDeniedFalcon512InvalidSignature)
+    })?;
 
     if !signature.verify_with_prepared(&digest, prepared) {
         return Err(SwigAuthenticateError::PermissionDeniedFalcon512InvalidSignature.into());

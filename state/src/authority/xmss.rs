@@ -267,7 +267,11 @@ impl AuthorityInfo for XmssSessionAuthority {
         if authority_payload.is_empty() {
             return Err(SwigAuthenticateError::InvalidAuthorityPayload.into());
         }
-        ed25519_authenticate(account_infos, authority_payload[0] as usize, &self.session_key)
+        ed25519_authenticate(
+            account_infos,
+            authority_payload[0] as usize,
+            &self.session_key,
+        )
     }
 
     fn start_session(
@@ -343,8 +347,9 @@ fn xmss_authenticate(
         SwigAuthenticateError::PermissionDeniedXmssInvalidSignatureAge,
     )?;
 
-    let sig = XmssSignature::ref_from_bytes(sig_bytes)
-        .map_err(|_| ProgramError::from(SwigAuthenticateError::PermissionDeniedXmssInvalidSignature))?;
+    let sig = XmssSignature::ref_from_bytes(sig_bytes).map_err(|_| {
+        ProgramError::from(SwigAuthenticateError::PermissionDeniedXmssInvalidSignature)
+    })?;
 
     let leaf = sig.leaf() as usize;
     let byte_idx = leaf / 8;
@@ -362,11 +367,13 @@ fn xmss_authenticate(
         &[],
     )?;
 
-    let key = XmssVerifyingKey::ref_from_bytes(public_key)
-        .map_err(|_| ProgramError::from(SwigAuthenticateError::PermissionDeniedXmssInvalidSignature))?;
+    let key = XmssVerifyingKey::ref_from_bytes(public_key).map_err(|_| {
+        ProgramError::from(SwigAuthenticateError::PermissionDeniedXmssInvalidSignature)
+    })?;
 
-    key.verify(&digest, sig)
-        .map_err(|_| ProgramError::from(SwigAuthenticateError::PermissionDeniedXmssInvalidSignature))?;
+    key.verify(&digest, sig).map_err(|_| {
+        ProgramError::from(SwigAuthenticateError::PermissionDeniedXmssInvalidSignature)
+    })?;
 
     used_leaves[byte_idx] |= bit_mask;
     Ok(())

@@ -261,7 +261,11 @@ impl AuthorityInfo for WinternitzSessionAuthority {
         if authority_payload.is_empty() {
             return Err(SwigAuthenticateError::InvalidAuthorityPayload.into());
         }
-        ed25519_authenticate(account_infos, authority_payload[0] as usize, &self.session_key)
+        ed25519_authenticate(
+            account_infos,
+            authority_payload[0] as usize,
+            &self.session_key,
+        )
     }
 
     fn start_session(
@@ -349,13 +353,16 @@ fn winternitz_authenticate(
         next_public_key,
     )?;
 
-    let key = WinternitzVerifyingKey::ref_from_bytes(current_public_key)
-        .map_err(|_| ProgramError::from(SwigAuthenticateError::PermissionDeniedWinternitzInvalidSignature))?;
-    let sig = WinternitzSignature::ref_from_bytes(sig_bytes)
-        .map_err(|_| ProgramError::from(SwigAuthenticateError::PermissionDeniedWinternitzInvalidSignature))?;
+    let key = WinternitzVerifyingKey::ref_from_bytes(current_public_key).map_err(|_| {
+        ProgramError::from(SwigAuthenticateError::PermissionDeniedWinternitzInvalidSignature)
+    })?;
+    let sig = WinternitzSignature::ref_from_bytes(sig_bytes).map_err(|_| {
+        ProgramError::from(SwigAuthenticateError::PermissionDeniedWinternitzInvalidSignature)
+    })?;
 
-    key.verify(&digest, sig)
-        .map_err(|_| ProgramError::from(SwigAuthenticateError::PermissionDeniedWinternitzInvalidSignature))?;
+    key.verify(&digest, sig).map_err(|_| {
+        ProgramError::from(SwigAuthenticateError::PermissionDeniedWinternitzInvalidSignature)
+    })?;
 
     // Rotate to the next one-time public key.
     current_public_key.copy_from_slice(next_public_key);
