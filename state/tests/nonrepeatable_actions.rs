@@ -5,6 +5,7 @@ use swig_state::{
         all_but_manage_authority::AllButManageAuthority,
         close_swig_authority::CloseSwigAuthority,
         manage_authority::ManageAuthority,
+        oracle_limit::OracleLimit,
         program::Program,
         program_all::ProgramAll,
         program_curated::ProgramCurated,
@@ -54,6 +55,7 @@ fn every_nonrepeatable_permission_type_is_rejected_twice_in_one_role() {
             AllButManageAuthority::LEN,
         ),
         (Permission::CloseSwigAuthority, CloseSwigAuthority::LEN),
+        (Permission::OracleLimit, OracleLimit::LEN),
     ];
 
     for (permission, data_len) in permissions {
