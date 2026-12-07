@@ -49,6 +49,7 @@ use crate::{
         SwigInstruction,
     },
     isolation::IsolationGuard,
+    oracle_limit,
     util::{
         assert_system_account_invariants, hash_except,
         rent::minimum_balance,
@@ -373,6 +374,9 @@ pub fn sign_v2(
     let has_program_curated_permission = !has_program_all_permission
         && RoleMut::get_action_mut::<ProgramCurated>(role.actions, &[])?.is_some();
     let mut check_wallet_shape = false;
+    if oracle_limit::has_oracle_limit(role.actions)? {
+        oracle_limit::check_tail(all_accounts)?;
+    }
     // Charge encoded transfer amounts before the config integrity snapshot.
     // Each CPI's actual debit is checked separately against its own transfer.
     let destination_limits = preflight_destination_limits(

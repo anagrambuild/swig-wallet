@@ -10202,6 +10202,7 @@ dependencies = [
  "solana-client",
  "solana-clock",
  "solana-compute-budget-interface",
+ "solana-ed25519-program",
  "solana-loader-v3-interface 8.0.1",
  "solana-nonce",
  "solana-program 3.0.0",
