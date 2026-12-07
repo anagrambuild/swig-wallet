@@ -935,7 +935,7 @@ impl SignV2Instruction {
     pub fn new_secp256r1_with_signers<F>(
         swig_account: Pubkey,
         swig_wallet_address: Pubkey,
-        mut authority_payload_fn: F,
+        authority_payload_fn: F,
         current_slot: u64,
         counter: u32,
         inner_instruction: Instruction,
@@ -946,12 +946,76 @@ impl SignV2Instruction {
     where
         F: FnMut(&[u8]) -> [u8; 64],
     {
-        let accounts = vec![
+        Self::build_secp256r1(
+            swig_account,
+            swig_wallet_address,
+            authority_payload_fn,
+            current_slot,
+            counter,
+            inner_instruction,
+            role_id,
+            public_key,
+            transaction_signers,
+            None,
+        )
+    }
+
+    pub fn new_secp256r1_with_oracle_limit<F>(
+        swig_account: Pubkey,
+        swig_wallet_address: Pubkey,
+        authority_payload_fn: F,
+        current_slot: u64,
+        counter: u32,
+        inner_instruction: Instruction,
+        role_id: u32,
+        public_key: &[u8; 33],
+        transaction_signers: &[Pubkey],
+        oracle_limit: &OracleLimitAccounts,
+    ) -> anyhow::Result<Vec<Instruction>>
+    where
+        F: FnMut(&[u8]) -> [u8; 64],
+    {
+        Self::build_secp256r1(
+            swig_account,
+            swig_wallet_address,
+            authority_payload_fn,
+            current_slot,
+            counter,
+            inner_instruction,
+            role_id,
+            public_key,
+            transaction_signers,
+            Some(oracle_limit),
+        )
+    }
+
+    fn build_secp256r1<F>(
+        swig_account: Pubkey,
+        swig_wallet_address: Pubkey,
+        mut authority_payload_fn: F,
+        current_slot: u64,
+        counter: u32,
+        inner_instruction: Instruction,
+        role_id: u32,
+        public_key: &[u8; 33],
+        transaction_signers: &[Pubkey],
+        oracle_limit: Option<&OracleLimitAccounts>,
+    ) -> anyhow::Result<Vec<Instruction>>
+    where
+        F: FnMut(&[u8]) -> [u8; 64],
+    {
+        let mut accounts = vec![
             AccountMeta::new(swig_account, false),
             AccountMeta::new(swig_wallet_address, false),
             AccountMeta::new_readonly(solana_system_interface::program::ID, false),
-            AccountMeta::new_readonly(solana_sdk::sysvar::instructions::ID, false),
         ];
+        // secp256r1 allows one instructions sysvar; with an oracle limit, the tail's.
+        if oracle_limit.is_none() {
+            accounts.push(AccountMeta::new_readonly(
+                solana_sdk::sysvar::instructions::ID,
+                false,
+            ));
+        }
         let (mut accounts, ixs) =
             compact_instructions(swig_wallet_address, accounts, vec![inner_instruction])?;
         for account in &mut accounts {
@@ -961,6 +1025,13 @@ impl SignV2Instruction {
             {
                 account.is_signer = true;
             }
+        }
+        if let Some(oracle_limit) = oracle_limit {
+            accounts.push(AccountMeta::new_readonly(
+                solana_sdk::sysvar::instructions::ID,
+                false,
+            ));
+            oracle_limit.append(&mut accounts)?;
         }
         let ix_bytes = ixs.into_bytes()?;
         let instruction_payload_len = u16::try_from(ix_bytes.len())?;
@@ -4642,28 +4713,42 @@ mod tests {
                     }],
                     data: Vec::new(),
                 };
-                let instruction = SignV2Instruction::new_secp256k1_with_oracle_limit(
+                let secp256k1 = SignV2Instruction::new_secp256k1_with_oracle_limit(
                     Pubkey::new_unique(),
                     Pubkey::new_unique(),
                     |_: &[u8]| [0; 65],
                     0,
                     1,
-                    inner_instruction,
+                    inner_instruction.clone(),
                     0,
                     &[],
                     &oracle_limit,
                 )
                 .unwrap();
-                let flags: Vec<(bool, bool)> = instruction
-                    .accounts
-                    .iter()
-                    .filter(|account| account.pubkey == developer_signer)
-                    .map(|account| (account.is_signer, account.is_writable))
-                    .collect();
-                assert_eq!(
-                    flags,
-                    [(true, developer_signer_writable || inner_writable); 2]
-                );
+                let secp256r1 = SignV2Instruction::new_secp256r1_with_oracle_limit(
+                    Pubkey::new_unique(),
+                    Pubkey::new_unique(),
+                    |_: &[u8]| [0; 64],
+                    0,
+                    1,
+                    inner_instruction,
+                    0,
+                    &[0; 33],
+                    &[],
+                    &oracle_limit,
+                )
+                .unwrap();
+                for accounts in [&secp256k1.accounts, &secp256r1[1].accounts] {
+                    let flags: Vec<(bool, bool)> = accounts
+                        .iter()
+                        .filter(|account| account.pubkey == developer_signer)
+                        .map(|account| (account.is_signer, account.is_writable))
+                        .collect();
+                    assert_eq!(
+                        flags,
+                        [(true, developer_signer_writable || inner_writable); 2]
+                    );
+                }
             }
         }
     }
