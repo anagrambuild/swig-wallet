@@ -8,6 +8,7 @@ use pinocchio::program_error::ProgramError;
 pub mod action;
 pub mod authority;
 pub mod constants;
+pub mod oracle_quote;
 pub mod reservation;
 pub mod role;
 pub mod sub_account_v2;
@@ -234,6 +235,20 @@ pub enum SwigAuthenticateError {
     PermissionDeniedProgramExecInvalidWalletAccount,
     /// Program execution cannot be the Swig program
     PermissionDeniedProgramExecCannotBeSwig,
+    /// No ed25519 instruction precedes the Swig instruction
+    PermissionDeniedOracleQuoteMissing,
+    /// The oracle quote instruction or message is malformed
+    PermissionDeniedOracleQuoteMalformed,
+    /// The oracle quote is not signed by the trusted quote signer
+    PermissionDeniedOracleQuoteUntrustedSigner,
+    /// The oracle quote is older than its maximum age or from a future slot
+    PermissionDeniedOracleQuoteStale,
+    /// The oracle quote does not price the spent mint
+    PermissionDeniedOracleQuoteMintNotQuoted,
+    /// The spend's USD value does not fit in a u64
+    PermissionDeniedOracleQuoteValueTooLarge,
+    /// The spend exceeds the role's oracle USD limit
+    PermissionDeniedOracleLimitExceeded,
 }
 
 impl From<SwigStateError> for ProgramError {
