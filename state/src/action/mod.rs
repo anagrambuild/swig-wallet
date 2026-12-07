@@ -13,6 +13,7 @@ pub mod close_swig_authority;
 pub mod manage_authority;
 pub mod manage_authorization_locks;
 pub mod oracle_limit;
+pub mod oracle_recurring_limit;
 pub mod program;
 pub mod program_all;
 pub mod program_curated;
@@ -38,6 +39,7 @@ use manage_authority::ManageAuthority;
 use manage_authorization_locks::ManageAuthorizationLocks;
 use no_padding::NoPadding;
 use oracle_limit::OracleLimit;
+use oracle_recurring_limit::OracleRecurringLimit;
 use pinocchio::program_error::ProgramError;
 use program::Program;
 use program_all::ProgramAll;
@@ -197,6 +199,8 @@ pub enum Permission {
     ManageAuthorizationLocks = 27,
     /// Permission to spend up to a USD value priced by a signed oracle quote
     OracleLimit = 28,
+    /// Permission to spend up to a recurring USD value priced by a signed oracle quote
+    OracleRecurringLimit = 29,
 }
 
 impl TryFrom<u16> for Permission {
@@ -206,7 +210,7 @@ impl TryFrom<u16> for Permission {
     fn try_from(value: u16) -> Result<Self, Self::Error> {
         match value {
             // SAFETY: `value` is guaranteed to be in the range of the enum variants.
-            0..=28 => Ok(unsafe { core::mem::transmute::<u16, Permission>(value) }),
+            0..=29 => Ok(unsafe { core::mem::transmute::<u16, Permission>(value) }),
             _ => Err(SwigStateError::PermissionLoadError.into()),
         }
     }
@@ -257,6 +261,7 @@ impl Permission {
             Permission::SubAccountV2Toggle => SubAccountV2Toggle::REPEATABLE,
             Permission::ManageAuthorizationLocks => ManageAuthorizationLocks::REPEATABLE,
             Permission::OracleLimit => OracleLimit::REPEATABLE,
+            Permission::OracleRecurringLimit => OracleRecurringLimit::REPEATABLE,
         }
     }
 }
@@ -344,6 +349,7 @@ impl ActionLoader {
             Permission::SubAccountV2Toggle => SubAccountV2Toggle::valid_layout(data),
             Permission::ManageAuthorizationLocks => ManageAuthorizationLocks::valid_layout(data),
             Permission::OracleLimit => OracleLimit::valid_layout(data),
+            Permission::OracleRecurringLimit => OracleRecurringLimit::valid_layout(data),
             _ => Ok(false),
         }
     }
