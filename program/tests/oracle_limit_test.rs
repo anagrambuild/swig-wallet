@@ -398,6 +398,160 @@ fn wrong_account_in_the_sysvar_slot_is_rejected() {
 }
 
 #[test_log::test]
+fn writable_developer_account_is_rejected() {
+    let (mut fixture, authority, role_id) = sol_fixture();
+    let mut sign = fixture.ed25519_sign(&authority, role_id, fixture.sol_transfer(TRANSFER));
+    let at = sign.accounts.len() - 2;
+    sign.accounts[at].is_writable = true;
+    assert_rejected(
+        &mut fixture,
+        &authority,
+        sign,
+        SwigError::WritableDeveloperProofAccount as u32,
+    );
+}
+
+#[test_log::test]
+fn developer_account_with_the_wrong_owner_is_rejected() {
+    let (mut fixture, authority, role_id) = sol_fixture();
+    let signer = fixture.developer_signer.pubkey();
+    let data = developer_account_data(
+        fixture.developer_bump,
+        DeveloperTier::Pro as u8,
+        &signer,
+        VALID_UNTIL,
+    );
+    fixture.set_developer_account(fixture.developer_account, data, Pubkey::new_unique());
+    let sign = fixture.ed25519_sign(&authority, role_id, fixture.sol_transfer(TRANSFER));
+    assert_rejected(
+        &mut fixture,
+        &authority,
+        sign,
+        SwigError::InvalidDeveloperAccount as u32,
+    );
+}
+
+#[test_log::test]
+fn corrupted_developer_account_is_rejected() {
+    let (mut fixture, authority, role_id) = sol_fixture();
+    let signer = fixture.developer_signer.pubkey();
+    let mut data = developer_account_data(
+        fixture.developer_bump,
+        DeveloperTier::Pro as u8,
+        &signer,
+        VALID_UNTIL,
+    );
+    data[0] = 2;
+    fixture.set_developer_account(
+        fixture.developer_account,
+        data,
+        Pubkey::new_from_array(DEVELOPER_ACCOUNT_REGISTRY_ID),
+    );
+    let sign = fixture.ed25519_sign(&authority, role_id, fixture.sol_transfer(TRANSFER));
+    assert_rejected(
+        &mut fixture,
+        &authority,
+        sign,
+        SwigError::InvalidDeveloperAccount as u32,
+    );
+}
+
+#[test_log::test]
+fn developer_account_bytes_away_from_their_pda_are_rejected() {
+    let (mut fixture, authority, role_id) = sol_fixture();
+    let signer = fixture.developer_signer.pubkey();
+    let data = developer_account_data(
+        fixture.developer_bump,
+        DeveloperTier::Pro as u8,
+        &signer,
+        VALID_UNTIL,
+    );
+    let elsewhere = Pubkey::new_unique();
+    fixture.set_developer_account(
+        elsewhere,
+        data,
+        Pubkey::new_from_array(DEVELOPER_ACCOUNT_REGISTRY_ID),
+    );
+    let mut sign = fixture.ed25519_sign(&authority, role_id, fixture.sol_transfer(TRANSFER));
+    let at = sign.accounts.len() - 2;
+    sign.accounts[at].pubkey = elsewhere;
+    assert_rejected(
+        &mut fixture,
+        &authority,
+        sign,
+        SwigError::InvalidDeveloperAccount as u32,
+    );
+}
+
+#[test_log::test]
+fn expired_developer_account_is_rejected() {
+    let (mut fixture, authority, role_id) = sol_fixture();
+    let signer = fixture.developer_signer.pubkey();
+    fixture.write_developer_account(DeveloperTier::Pro as u8, &signer, NOW);
+    let sign = fixture.ed25519_sign(&authority, role_id, fixture.sol_transfer(TRANSFER));
+    assert_rejected(
+        &mut fixture,
+        &authority,
+        sign,
+        SwigError::DeveloperAccountExpired as u32,
+    );
+}
+
+#[test_log::test]
+fn free_tier_developer_account_is_rejected() {
+    let (mut fixture, authority, role_id) = sol_fixture();
+    let signer = fixture.developer_signer.pubkey();
+    fixture.write_developer_account(DeveloperTier::Free as u8, &signer, VALID_UNTIL);
+    let sign = fixture.ed25519_sign(&authority, role_id, fixture.sol_transfer(TRANSFER));
+    assert_rejected(
+        &mut fixture,
+        &authority,
+        sign,
+        SwigError::InsufficientDeveloperTier as u32,
+    );
+}
+
+#[test_log::test]
+fn developer_account_without_a_signer_is_rejected() {
+    let (mut fixture, authority, role_id) = sol_fixture();
+    fixture.write_developer_account(DeveloperTier::Pro as u8, &Pubkey::default(), VALID_UNTIL);
+    let sign = fixture.ed25519_sign(&authority, role_id, fixture.sol_transfer(TRANSFER));
+    assert_rejected(
+        &mut fixture,
+        &authority,
+        sign,
+        SwigError::DeveloperSignerNotSet as u32,
+    );
+}
+
+#[test_log::test]
+fn wrong_developer_signer_is_rejected() {
+    let (mut fixture, authority, role_id) = sol_fixture();
+    fixture.write_developer_account(DeveloperTier::Pro as u8, &Pubkey::new_unique(), VALID_UNTIL);
+    let sign = fixture.ed25519_sign(&authority, role_id, fixture.sol_transfer(TRANSFER));
+    assert_rejected(
+        &mut fixture,
+        &authority,
+        sign,
+        SwigError::DeveloperSignerMismatch as u32,
+    );
+}
+
+#[test_log::test]
+fn developer_signer_that_did_not_sign_is_rejected() {
+    let (mut fixture, authority, role_id) = sol_fixture();
+    let mut sign = fixture.ed25519_sign(&authority, role_id, fixture.sol_transfer(TRANSFER));
+    let at = sign.accounts.len() - 1;
+    sign.accounts[at].is_signer = false;
+    assert_rejected(
+        &mut fixture,
+        &authority,
+        sign,
+        SwigError::MissingDeveloperSignature as u32,
+    );
+}
+
+#[test_log::test]
 fn zero_lamport_spend_without_the_tail_is_rejected() {
     let (mut fixture, authority, role_id) = sol_fixture();
     let sign = SignV2Instruction::new_ed25519_with_signers(
@@ -419,4 +573,19 @@ fn zero_lamport_spend_without_the_tail_is_rejected() {
     );
     assert_error(result, 0, SwigError::MissingOracleLimitAccounts as u32);
     assert_eq!(fixture.snapshot(), before);
+}
+
+#[test_log::test]
+fn expired_developer_account_is_rejected_before_the_transfer_runs() {
+    let (mut fixture, authority, role_id) = sol_fixture();
+    let signer = fixture.developer_signer.pubkey();
+    fixture.write_developer_account(DeveloperTier::Pro as u8, &signer, NOW);
+    let overdraft = fixture.context.svm.get_balance(&fixture.wallet).unwrap() + 1;
+    let sign = fixture.ed25519_sign(&authority, role_id, fixture.sol_transfer(overdraft));
+    assert_rejected(
+        &mut fixture,
+        &authority,
+        sign,
+        SwigError::DeveloperAccountExpired as u32,
+    );
 }
