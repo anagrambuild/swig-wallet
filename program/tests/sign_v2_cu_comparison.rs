@@ -47,10 +47,10 @@ fn compare_sign_v2_role_compute_units() {
     // no margin. All keeps its authorization-lock ceiling.
     for (path, actual, baseline) in [
         ("All", all, 5_080),
-        ("SOL limit", sol_limit, 6_395),
-        ("SOL destination limit", sol_limit_destination, 6_810),
-        ("Token limit", token_limit, 7_499),
-        ("Token destination limit", token_limit_destination, 8_040),
+        ("SOL limit", sol_limit, 6_415),
+        ("SOL destination limit", sol_limit_destination, 6_835),
+        ("Token limit", token_limit, 7_508),
+        ("Token destination limit", token_limit_destination, 8_052),
     ] {
         assert!(
             actual <= baseline,

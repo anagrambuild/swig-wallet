@@ -8,8 +8,9 @@ use pinocchio::{
     },
 };
 use swig_state::{
-    action::{Action, Permission},
-    oracle_quote::{quote_entries, signed_message, ED25519_PROGRAM_ID},
+    action::{oracle_limit::OracleLimit, Action, Permission},
+    oracle_quote::{quote_entries, signed_message, usd_micros, ED25519_PROGRAM_ID},
+    role::RoleMut,
     SwigAuthenticateError, Transmutable,
 };
 
@@ -68,4 +69,18 @@ pub fn load_quote(all_accounts: &[AccountInfo], slot: u64) -> Result<&[u8], Prog
     }
 
     Err(SwigAuthenticateError::PermissionDeniedOracleQuoteMissing.into())
+}
+
+pub fn charge(
+    actions: &mut [u8],
+    entries: &[u8],
+    mint: &[u8],
+    spent: u64,
+) -> Result<(), ProgramError> {
+    let usd_micros = usd_micros(entries, mint, spent)?;
+    if let Some(action) = RoleMut::get_action_mut::<OracleLimit>(actions, &[])? {
+        action.run(usd_micros)?;
+    }
+
+    Ok(())
 }
