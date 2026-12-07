@@ -286,6 +286,10 @@ pub fn close_token_account_v1(
             let amount = u64::from_le_bytes(token_data[64..72].try_into().unwrap());
             let spent = wsol_accounted_balance(amount, reserve, token_account.lamports())?;
             if !unrestricted_spend {
+                // No quote reaches this instruction to charge the USD budget.
+                if crate::oracle_limit::has_oracle_limit(role.actions)? {
+                    return Err(SwigAuthenticateError::PermissionDeniedMissingPermission.into());
+                }
                 let general_limit = if let Some(limit) =
                     RoleMut::get_action_mut::<TokenLimit>(role.actions, &native_mint)?
                 {
