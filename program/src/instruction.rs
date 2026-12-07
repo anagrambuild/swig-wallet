@@ -154,7 +154,8 @@ pub enum SwigInstruction {
     /// those locks, which SignV2 writes back to the Swig account.
     ///
     /// A limited role holding an oracle limit must end its accounts with the
-    /// instructions sysvar, its Developer Account and the developer signer.
+    /// instructions sysvar, its Developer Account and the developer signer,
+    /// and needs a signed ed25519 price-quote instruction before this one.
     ///
     /// Required accounts:
     /// 1. `[writable]` Swig wallet account
