@@ -30,8 +30,8 @@ use swig::{
 use swig_interface::{AuthorityConfig, ClientAction, OracleLimitAccounts, SignV2Instruction};
 use swig_state::{
     action::{
-        all::All, oracle_limit::OracleLimit, program_all::ProgramAll, sol_limit::SolLimit,
-        token_limit::TokenLimit,
+        all::All, oracle_limit::OracleLimit, oracle_recurring_limit::OracleRecurringLimit,
+        program_all::ProgramAll, sol_limit::SolLimit, token_limit::TokenLimit,
     },
     authority::AuthorityType,
     oracle_quote::{DOMAIN, MAX_AGE_SLOTS, ORACLE_QUOTE_SIGNER},
@@ -50,7 +50,7 @@ const TRANSFER: u64 = LAMPORTS_PER_SOL / 100;
 const TOKEN_TRANSFER: u64 = 1_000_000;
 const SOL_RATE: (u64, u8) = (40_757_576_640_696, 49);
 const TOKEN_RATE: (u64, u8) = (549_645_862_857, 39);
-const ORACLE_SOL_SPEND_CEILING: u64 = 8_885;
+const ORACLE_SOL_SPEND_CEILING: u64 = 8_908;
 const PRECOMPILE_INVALID_SIGNATURE: u32 = 2;
 
 fn usd(amount: u64, (rate, shift): (u64, u8)) -> u64 {
@@ -321,6 +321,16 @@ impl Fixture {
         role.get_action::<OracleLimit>(&[]).unwrap().unwrap().amount
     }
 
+    fn oracle_recurring_amount(&self, role_id: u32) -> u64 {
+        let account = self.context.svm.get_account(&self.swig).unwrap();
+        let swig = SwigWithRoles::from_bytes(&account.data).unwrap();
+        let role = swig.get_role(role_id).unwrap().unwrap();
+        role.get_action::<OracleRecurringLimit>(&[])
+            .unwrap()
+            .unwrap()
+            .current_amount
+    }
+
     fn sol_limit_amount(&self, role_id: u32) -> u64 {
         let account = self.context.svm.get_account(&self.swig).unwrap();
         let swig = SwigWithRoles::from_bytes(&account.data).unwrap();
@@ -532,6 +542,42 @@ fn a_spend_equal_to_the_budget_passes_and_one_micro_usd_over_fails() {
 }
 
 #[test_log::test]
+fn recurring_limit_resets_after_its_window() {
+    let mut fixture = Fixture::new();
+    let value = usd(TRANSFER, SOL_RATE);
+    let (authority, role_id) = fixture.add_ed25519_role(vec![
+        ClientAction::ProgramAll(ProgramAll {}),
+        ClientAction::OracleRecurringLimit(OracleRecurringLimit {
+            recurring_amount: value,
+            window: 100,
+            last_reset: 0,
+            current_amount: value,
+        }),
+    ]);
+    let sign = fixture.ed25519_sign(&authority, role_id, fixture.sol_transfer(TRANSFER));
+    let quote = fixture.sol_quote();
+    fixture.send_ed25519(&authority, &[quote, sign]).unwrap();
+    assert_eq!(fixture.oracle_recurring_amount(role_id), 0);
+
+    let sign = fixture.ed25519_sign(&authority, role_id, fixture.sol_transfer(TRANSFER));
+    let quote = fixture.sol_quote();
+    let before = fixture.snapshot();
+    assert_error(
+        fixture.send_ed25519(&authority, &[quote, sign]),
+        1,
+        SwigAuthenticateError::PermissionDeniedOracleLimitExceeded as u32,
+    );
+    assert_eq!(fixture.snapshot(), before);
+
+    let next_window = START_SLOT + 101;
+    fixture.context.svm.warp_to_slot(next_window);
+    let sign = fixture.ed25519_sign(&authority, role_id, fixture.sol_transfer(TRANSFER));
+    let quote = fixture.quote(next_window, &[(spl_token::native_mint::ID, SOL_RATE)]);
+    fixture.send_ed25519(&authority, &[quote, sign]).unwrap();
+    assert_eq!(fixture.oracle_recurring_amount(role_id), 0);
+}
+
+#[test_log::test]
 fn sol_limit_and_oracle_limit_are_both_charged_and_both_must_fit() {
     let mut fixture = Fixture::new();
     let value = usd(TRANSFER, SOL_RATE);
@@ -571,6 +617,49 @@ fn sol_limit_and_oracle_limit_are_both_charged_and_both_must_fit() {
             fixture.send_ed25519(authority, &[quote, sign]),
             1,
             code as u32,
+        );
+        assert_eq!(fixture.snapshot(), before);
+    }
+}
+
+#[test_log::test]
+fn oracle_limit_and_recurring_limit_are_both_charged_and_both_must_fit() {
+    let mut fixture = Fixture::new();
+    let value = usd(TRANSFER, SOL_RATE);
+    let role = |fixed: u64, recurring: u64| {
+        vec![
+            ClientAction::ProgramAll(ProgramAll {}),
+            ClientAction::OracleLimit(OracleLimit { amount: fixed }),
+            ClientAction::OracleRecurringLimit(OracleRecurringLimit {
+                recurring_amount: recurring,
+                window: 100,
+                last_reset: 0,
+                current_amount: recurring,
+            }),
+        ]
+    };
+    let (both, both_role) = fixture.add_ed25519_role(role(2 * value, 2 * value));
+    let (fixed_short, fixed_short_role) = fixture.add_ed25519_role(role(value - 1, 2 * value));
+    let (recurring_short, recurring_short_role) =
+        fixture.add_ed25519_role(role(2 * value, value - 1));
+
+    let sign = fixture.ed25519_sign(&both, both_role, fixture.sol_transfer(TRANSFER));
+    let quote = fixture.sol_quote();
+    fixture.send_ed25519(&both, &[quote, sign]).unwrap();
+    assert_eq!(fixture.oracle_amount(both_role), value);
+    assert_eq!(fixture.oracle_recurring_amount(both_role), value);
+
+    for (authority, role_id) in [
+        (&fixed_short, fixed_short_role),
+        (&recurring_short, recurring_short_role),
+    ] {
+        let sign = fixture.ed25519_sign(authority, role_id, fixture.sol_transfer(TRANSFER));
+        let quote = fixture.sol_quote();
+        let before = fixture.snapshot();
+        assert_error(
+            fixture.send_ed25519(authority, &[quote, sign]),
+            1,
+            SwigAuthenticateError::PermissionDeniedOracleLimitExceeded as u32,
         );
         assert_eq!(fixture.snapshot(), before);
     }
