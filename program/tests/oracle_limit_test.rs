@@ -36,13 +36,17 @@ use swig_state::{
         all::All, oracle_limit::OracleLimit, oracle_recurring_limit::OracleRecurringLimit,
         program_all::ProgramAll, sol_limit::SolLimit, token_limit::TokenLimit,
     },
-    authority::AuthorityType,
+    authority::{programexec::ProgramExecAuthority, AuthorityType},
     oracle_quote::{DOMAIN, MAX_AGE_SLOTS, ORACLE_QUOTE_SIGNER},
     swig::{swig_wallet_address_seeds, SwigWithRoles},
     SwigAuthenticateError,
 };
 
 type TxResult = Result<TransactionMetadata, FailedTransactionMetadata>;
+
+mod program_exec_test_program {
+    solana_sdk::declare_id!("BXAu5ZWHnGun2XZjUZ9nqwiZ5dNVmofPGYdMC4rx4qLV");
+}
 
 const START_SLOT: u64 = 1_000;
 const NOW: i64 = 1_800_000_000;
@@ -849,6 +853,75 @@ fn secp256r1_authority_spends_with_the_developer_signer_as_fee_payer() {
 #[test_log::test]
 fn secp256r1_developer_signer_may_pay_and_be_read_only_in_the_inner_instruction() {
     secp256r1_spend(true, true);
+}
+
+fn program_exec_spend(target_ix_index: Option<u8>) {
+    let mut fixture = Fixture::new();
+    let program = std::fs::read("../target/deploy/test_program_authority.so").unwrap();
+    fixture
+        .context
+        .svm
+        .add_program(program_exec_test_program::ID, &program)
+        .unwrap();
+    let discriminator = [1, 2, 3, 4, 5, 6, 7, 8];
+    let authority = ProgramExecAuthority::create_authority_data(
+        &program_exec_test_program::ID.to_bytes(),
+        &discriminator,
+    );
+    let role_id = fixture.add_role(
+        AuthorityConfig {
+            authority_type: AuthorityType::ProgramExec,
+            authority: &authority,
+        },
+        oracle_role(BUDGET),
+    );
+
+    let preceding = Instruction {
+        program_id: program_exec_test_program::ID,
+        accounts: vec![
+            AccountMeta::new_readonly(fixture.swig, false),
+            AccountMeta::new_readonly(fixture.wallet, false),
+            AccountMeta::new_readonly(Pubkey::new_unique(), false),
+            AccountMeta::new_readonly(program_id(), false),
+        ],
+        data: discriminator.to_vec(),
+    };
+    let payer = fixture.context.default_payer.pubkey();
+    let instructions = SignV2Instruction::new_program_exec_with_oracle_limit(
+        fixture.swig,
+        fixture.wallet,
+        payer,
+        preceding,
+        fixture.sol_transfer(TRANSFER),
+        role_id,
+        target_ix_index,
+        &[],
+        &fixture.oracle_accounts(),
+    )
+    .unwrap();
+    let quote = fixture.sol_quote();
+    send(
+        &mut fixture.context.svm,
+        &payer,
+        &[quote, instructions[0].clone(), instructions[1].clone()],
+        &[&fixture.context.default_payer, &fixture.developer_signer],
+    )
+    .unwrap();
+
+    assert_eq!(
+        fixture.oracle_amount(role_id),
+        BUDGET - usd(TRANSFER, SOL_RATE)
+    );
+}
+
+#[test_log::test]
+fn program_exec_authority_spends_with_its_instruction_between_quote_and_sign() {
+    program_exec_spend(None);
+}
+
+#[test_log::test]
+fn program_exec_authority_spends_with_an_explicit_instruction_index() {
+    program_exec_spend(Some(1));
 }
 
 #[test_log::test]
