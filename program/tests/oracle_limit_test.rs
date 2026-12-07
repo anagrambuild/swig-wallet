@@ -1,6 +1,9 @@
 #![cfg(not(feature = "program_scope_test"))]
 
 mod common;
+use alloy_primitives::B256;
+use alloy_signer::SignerSync;
+use alloy_signer_local::{LocalSigner, PrivateKeySigner};
 use common::*;
 use litesvm::{
     types::{FailedTransactionMetadata, TransactionMetadata},
@@ -131,6 +134,15 @@ fn assert_error(result: TxResult, instruction: u8, code: u32) {
         err,
         TransactionError::InstructionError(instruction, InstructionError::Custom(code))
     );
+}
+
+fn secp256k1_authority(wallet: &PrivateKeySigner) -> Vec<u8> {
+    wallet
+        .credential()
+        .verifying_key()
+        .to_encoded_point(false)
+        .to_bytes()[1..]
+        .to_vec()
 }
 
 #[derive(Debug, PartialEq)]
@@ -663,6 +675,80 @@ fn oracle_limit_and_recurring_limit_are_both_charged_and_both_must_fit() {
         );
         assert_eq!(fixture.snapshot(), before);
     }
+}
+
+fn secp256k1_spend(developer_signer_pays: bool, inner_reads_developer_signer: bool) {
+    let mut fixture = Fixture::new();
+    let wallet = LocalSigner::random();
+    let authority = secp256k1_authority(&wallet);
+    let role_id = fixture.add_role(
+        AuthorityConfig {
+            authority_type: AuthorityType::Secp256k1,
+            authority: &authority,
+        },
+        oracle_role(BUDGET),
+    );
+
+    let accounts = OracleLimitAccounts {
+        developer_signer_writable: developer_signer_pays,
+        ..fixture.oracle_accounts()
+    };
+    let mut transfer = fixture.sol_transfer(TRANSFER);
+    if inner_reads_developer_signer {
+        transfer.accounts.push(AccountMeta::new_readonly(
+            fixture.developer_signer.pubkey(),
+            false,
+        ));
+    }
+    let sign = SignV2Instruction::new_secp256k1_with_oracle_limit(
+        fixture.swig,
+        fixture.wallet,
+        |payload: &[u8]| -> [u8; 65] {
+            let mut hash = [0u8; 32];
+            hash.copy_from_slice(&payload[..32]);
+            wallet.sign_hash_sync(&B256::from(hash)).unwrap().as_bytes()
+        },
+        START_SLOT,
+        1,
+        transfer,
+        role_id,
+        &[],
+        &accounts,
+    )
+    .unwrap();
+    let quote = fixture.sol_quote();
+    let (payer, signers) = if developer_signer_pays {
+        (
+            fixture.developer_signer.pubkey(),
+            vec![&fixture.developer_signer],
+        )
+    } else {
+        (
+            fixture.context.default_payer.pubkey(),
+            vec![&fixture.context.default_payer, &fixture.developer_signer],
+        )
+    };
+    send(&mut fixture.context.svm, &payer, &[quote, sign], &signers).unwrap();
+
+    assert_eq!(
+        fixture.oracle_amount(role_id),
+        BUDGET - usd(TRANSFER, SOL_RATE)
+    );
+}
+
+#[test_log::test]
+fn secp256k1_authority_spends_with_the_oracle_tail() {
+    secp256k1_spend(false, false);
+}
+
+#[test_log::test]
+fn secp256k1_authority_spends_with_the_developer_signer_as_fee_payer() {
+    secp256k1_spend(true, false);
+}
+
+#[test_log::test]
+fn secp256k1_developer_signer_may_pay_and_be_read_only_in_the_inner_instruction() {
+    secp256k1_spend(true, true);
 }
 
 #[test_log::test]
@@ -1302,6 +1388,75 @@ fn expired_developer_account_is_rejected_before_the_transfer_runs() {
         sign,
         SwigError::DeveloperAccountExpired as u32,
     );
+}
+
+fn secp256k1_credit_developer_signer(developer_signer_writable: bool) {
+    let mut fixture = Fixture::new();
+    let wallet = LocalSigner::random();
+    let authority = secp256k1_authority(&wallet);
+    let role_id = fixture.add_role(
+        AuthorityConfig {
+            authority_type: AuthorityType::Secp256k1,
+            authority: &authority,
+        },
+        oracle_role(BUDGET),
+    );
+
+    let developer_signer = fixture.developer_signer.pubkey();
+    let accounts = OracleLimitAccounts {
+        developer_signer_writable,
+        ..fixture.oracle_accounts()
+    };
+    let pay_developer_signer = solana_system_interface::instruction::transfer(
+        &fixture.wallet,
+        &developer_signer,
+        TRANSFER,
+    );
+    let sign = SignV2Instruction::new_secp256k1_with_oracle_limit(
+        fixture.swig,
+        fixture.wallet,
+        |payload: &[u8]| -> [u8; 65] {
+            let mut hash = [0u8; 32];
+            hash.copy_from_slice(&payload[..32]);
+            wallet.sign_hash_sync(&B256::from(hash)).unwrap().as_bytes()
+        },
+        START_SLOT,
+        1,
+        pay_developer_signer,
+        role_id,
+        &[],
+        &accounts,
+    )
+    .unwrap();
+    let quote = fixture.sol_quote();
+    let before = fixture.context.svm.get_balance(&developer_signer).unwrap();
+    let payer = fixture.context.default_payer.pubkey();
+    send(
+        &mut fixture.context.svm,
+        &payer,
+        &[quote, sign],
+        &[&fixture.context.default_payer, &fixture.developer_signer],
+    )
+    .unwrap();
+
+    assert_eq!(
+        fixture.oracle_amount(role_id),
+        BUDGET - usd(TRANSFER, SOL_RATE)
+    );
+    assert_eq!(
+        fixture.context.svm.get_balance(&developer_signer).unwrap(),
+        before + TRANSFER
+    );
+}
+
+#[test_log::test]
+fn secp256k1_inner_instruction_may_credit_the_developer_signer() {
+    secp256k1_credit_developer_signer(true);
+}
+
+#[test_log::test]
+fn secp256k1_inner_instruction_may_credit_the_developer_signer_without_the_writable_flag() {
+    secp256k1_credit_developer_signer(false);
 }
 
 #[test_log::test]

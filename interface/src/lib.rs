@@ -797,12 +797,66 @@ impl SignV2Instruction {
     pub fn new_secp256k1_with_signers<F>(
         swig_account: Pubkey,
         swig_wallet_address: Pubkey,
+        authority_payload_fn: F,
+        current_slot: u64,
+        counter: u32,
+        inner_instruction: Instruction,
+        role_id: u32,
+        transaction_signers: &[Pubkey],
+    ) -> anyhow::Result<Instruction>
+    where
+        F: FnMut(&[u8]) -> [u8; 65],
+    {
+        Self::build_secp256k1(
+            swig_account,
+            swig_wallet_address,
+            authority_payload_fn,
+            current_slot,
+            counter,
+            inner_instruction,
+            role_id,
+            transaction_signers,
+            None,
+        )
+    }
+
+    pub fn new_secp256k1_with_oracle_limit<F>(
+        swig_account: Pubkey,
+        swig_wallet_address: Pubkey,
+        authority_payload_fn: F,
+        current_slot: u64,
+        counter: u32,
+        inner_instruction: Instruction,
+        role_id: u32,
+        transaction_signers: &[Pubkey],
+        oracle_limit: &OracleLimitAccounts,
+    ) -> anyhow::Result<Instruction>
+    where
+        F: FnMut(&[u8]) -> [u8; 65],
+    {
+        Self::build_secp256k1(
+            swig_account,
+            swig_wallet_address,
+            authority_payload_fn,
+            current_slot,
+            counter,
+            inner_instruction,
+            role_id,
+            transaction_signers,
+            Some(oracle_limit),
+        )
+    }
+
+    fn build_secp256k1<F>(
+        swig_account: Pubkey,
+        swig_wallet_address: Pubkey,
         mut authority_payload_fn: F,
         current_slot: u64,
         counter: u32,
         inner_instruction: Instruction,
         role_id: u32,
         transaction_signers: &[Pubkey],
+        oracle_limit: Option<&OracleLimitAccounts>,
     ) -> anyhow::Result<Instruction>
     where
         F: FnMut(&[u8]) -> [u8; 65],
@@ -821,6 +875,13 @@ impl SignV2Instruction {
             {
                 account.is_signer = true;
             }
+        }
+        if let Some(oracle_limit) = oracle_limit {
+            accounts.push(AccountMeta::new_readonly(
+                solana_sdk::sysvar::instructions::ID,
+                false,
+            ));
+            oracle_limit.append(&mut accounts)?;
         }
         let ix_bytes = ixs.into_bytes()?;
         let instruction_payload_len = u16::try_from(ix_bytes.len())?;
@@ -965,7 +1026,7 @@ impl From<Pubkey> for AuthorityRentAccounts {
 pub struct OracleLimitAccounts {
     pub developer_account: Pubkey,
     pub developer_signer: Pubkey,
-    /// True when the developer signer pays the fee: secp256k1 and secp256r1 sign account flags.
+    /// True when the signer pays the fee or another instruction writes it; inner writes are added.
     pub developer_signer_writable: bool,
 }
 
@@ -974,11 +1035,22 @@ impl OracleLimitAccounts {
         if accounts.len() + 2 > MAX_ACCOUNTS {
             return Err(CompactInstructionError::TooManyAccounts.into());
         }
+        let is_writable = self.developer_signer_writable
+            || accounts
+                .iter()
+                .any(|account| account.pubkey == self.developer_signer && account.is_writable);
+        for account in accounts
+            .iter_mut()
+            .filter(|account| account.pubkey == self.developer_signer)
+        {
+            account.is_signer = true;
+            account.is_writable = is_writable;
+        }
         accounts.push(AccountMeta::new_readonly(self.developer_account, false));
         accounts.push(AccountMeta {
             pubkey: self.developer_signer,
             is_signer: true,
-            is_writable: self.developer_signer_writable,
+            is_writable,
         });
         Ok(())
     }
@@ -4549,6 +4621,51 @@ mod tests {
             error.downcast_ref::<CompactInstructionError>(),
             Some(&CompactInstructionError::TooManyAccounts)
         );
+    }
+
+    #[test]
+    fn oracle_limit_developer_signer_metas_share_their_flags() {
+        let developer_signer = Pubkey::new_unique();
+        for developer_signer_writable in [false, true] {
+            for inner_writable in [false, true] {
+                let oracle_limit = OracleLimitAccounts {
+                    developer_account: Pubkey::new_unique(),
+                    developer_signer,
+                    developer_signer_writable,
+                };
+                let inner_instruction = Instruction {
+                    program_id: Pubkey::new_unique(),
+                    accounts: vec![AccountMeta {
+                        pubkey: developer_signer,
+                        is_signer: false,
+                        is_writable: inner_writable,
+                    }],
+                    data: Vec::new(),
+                };
+                let instruction = SignV2Instruction::new_secp256k1_with_oracle_limit(
+                    Pubkey::new_unique(),
+                    Pubkey::new_unique(),
+                    |_: &[u8]| [0; 65],
+                    0,
+                    1,
+                    inner_instruction,
+                    0,
+                    &[],
+                    &oracle_limit,
+                )
+                .unwrap();
+                let flags: Vec<(bool, bool)> = instruction
+                    .accounts
+                    .iter()
+                    .filter(|account| account.pubkey == developer_signer)
+                    .map(|account| (account.is_signer, account.is_writable))
+                    .collect();
+                assert_eq!(
+                    flags,
+                    [(true, developer_signer_writable || inner_writable); 2]
+                );
+            }
+        }
     }
 
     #[test]
