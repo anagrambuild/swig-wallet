@@ -245,12 +245,12 @@ fn test_token_transfer_with_program_scope_v2() {
         "Account difference (swig - regular): {} accounts",
         account_difference
     );
-    // Required wallet-PDA validation, measured at 76a48d1 with CI's scope
-    // fixture (SBPF v3, platform-tools v1.53, LiteSVM 0.16): 7,837 total CU.
-    assert!(swig_transfer_cu - regular_transfer_cu <= 7761);
+    // Combined fixes with CI's scope fixture (SBPF v3, tools v1.53, LiteSVM 0.16):
+    // 8,534 total CU, including 76 token-program CU, with modest build headroom.
+    assert!(swig_transfer_cu - regular_transfer_cu <= 8_624);
     assert!(
-        swig_transfer_cu <= 7_837,
-        "ProgramScope SignV2 consumed {swig_transfer_cu} CU, exceeding the wallet-validation baseline of 7837 CU"
+        swig_transfer_cu <= 8_700,
+        "ProgramScope SignV2 consumed {swig_transfer_cu} CU, exceeding the combined baseline of 8700 CU"
     );
 }
 
@@ -426,9 +426,11 @@ fn read_program_scope_state_v2(
 
                 // Check if this ProgramScope targets our account
                 if program_scope.target_account == target_bytes {
+                    let current_amount = program_scope.current_amount;
+                    let limit = program_scope.limit;
                     println!("Found ProgramScope for target account (SignV2)");
-                    println!("  Current amount: {}", program_scope.current_amount);
-                    println!("  Limit: {}", program_scope.limit);
+                    println!("  Current amount: {current_amount}");
+                    println!("  Limit: {limit}");
                     println!("  Last reset: {}", program_scope.last_reset);
                     println!(
                         "  Balance field indices: {}..{}",
@@ -458,7 +460,7 @@ fn read_program_scope_state_v2(
                         }
                     }
 
-                    return Some(program_scope.current_amount);
+                    return Some(current_amount);
                 }
             }
         }
@@ -2023,7 +2025,7 @@ fn test_program_scope_invalid_balance_field_indices_v2() {
     .unwrap();
 
     // Create ProgramScope with invalid balance field indices (end > account data
-    // length) SPL Token accounts are typically 165 bytes, so setting end to 200
+    // length) SPL Token accounts are typically 165 bytes, so setting end to 198
     // is invalid
     let invalid_program_scope = ProgramScope {
         program_id: spl_token::ID.to_bytes(),
@@ -2035,7 +2037,7 @@ fn test_program_scope_invalid_balance_field_indices_v2() {
         window: 0,
         last_reset: 0,
         balance_field_start: 190, // Invalid: beyond typical SPL token account size
-        balance_field_end: 200,   // Invalid: beyond typical SPL token account size
+        balance_field_end: 198,   // Valid U64 width, beyond the account size
     };
 
     // Add authority with invalid ProgramScope
@@ -2096,18 +2098,28 @@ fn test_program_scope_invalid_balance_field_indices_v2() {
     let tx =
         VersionedTransaction::try_new(VersionedMessage::V0(message), &[&swig_authority]).unwrap();
 
-    let result = context.svm.send_transaction(tx);
-
-    // The transaction should fail because the balance field indices are invalid
-    assert!(
-        result.is_err(),
-        "Transfer with invalid balance field indices should fail"
+    let before_source = context.svm.get_account(&swig_wallet_ata).unwrap();
+    let before_destination = context.svm.get_account(&recipient_ata).unwrap();
+    let before_config = context.svm.get_account(&swig).unwrap();
+    let error = context.svm.send_transaction(tx).unwrap_err();
+    assert_eq!(
+        error.err,
+        TransactionError::InstructionError(
+            0,
+            InstructionError::Custom(
+                swig::error::SwigError::InvalidProgramScopeBalanceFields as u32
+            ),
+        )
     );
-
-    // Check that the error is related to invalid program scope balance fields
-    if let Err(e) = result {
-        println!("✅ Correctly failed with error: {:?}", e.err);
-    }
+    assert_eq!(
+        context.svm.get_account(&swig_wallet_ata).unwrap(),
+        before_source
+    );
+    assert_eq!(
+        context.svm.get_account(&recipient_ata).unwrap(),
+        before_destination
+    );
+    assert_eq!(context.svm.get_account(&swig).unwrap(), before_config);
 
     println!("✅ Invalid balance field indices test completed successfully (SignV2)!");
 }

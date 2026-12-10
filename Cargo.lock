@@ -10215,18 +10215,54 @@ dependencies = [
  "spl-memo",
  "spl-token-2022-interface 2.1.0",
  "static_assertions",
- "swig-assertions",
- "swig-compact-instructions",
- "swig-interface",
- "swig-no-padding",
+ "swig-assertions 3.0.0",
+ "swig-compact-instructions 3.0.0",
+ "swig-interface 3.0.0",
+ "swig-no-padding 3.0.0",
  "swig-shank-macro",
- "swig-state",
+ "swig-state 3.0.0",
  "test-log",
+]
+
+[[package]]
+name = "swig"
+version = "3.0.0"
+source = "git+https://github.com/anagrambuild/swig-wallet.git?rev=2f5d3b2503410a208ecd038cfaf402cd38acbf6d#2f5d3b2503410a208ecd038cfaf402cd38acbf6d"
+dependencies = [
+ "anyhow",
+ "bs58",
+ "bytemuck",
+ "default-env",
+ "num_enum",
+ "pinocchio 0.9.0",
+ "pinocchio-pubkey 0.3.0",
+ "pinocchio-system",
+ "pinocchio-token",
+ "shank_idl",
+ "solana-security-txt",
+ "solana-sha256-hasher 3.1.0",
+ "static_assertions",
+ "swig-assertions 3.0.0 (git+https://github.com/anagrambuild/swig-wallet.git?rev=2f5d3b2503410a208ecd038cfaf402cd38acbf6d)",
+ "swig-compact-instructions 3.0.0 (git+https://github.com/anagrambuild/swig-wallet.git?rev=2f5d3b2503410a208ecd038cfaf402cd38acbf6d)",
+ "swig-no-padding 3.0.0 (git+https://github.com/anagrambuild/swig-wallet.git?rev=2f5d3b2503410a208ecd038cfaf402cd38acbf6d)",
+ "swig-shank-macro",
+ "swig-state 3.0.0 (git+https://github.com/anagrambuild/swig-wallet.git?rev=2f5d3b2503410a208ecd038cfaf402cd38acbf6d)",
 ]
 
 [[package]]
 name = "swig-assertions"
 version = "3.0.0"
+dependencies = [
+ "pinocchio 0.9.0",
+ "pinocchio-pubkey 0.3.0",
+ "pinocchio-system",
+ "solana-pubkey 4.2.1",
+]
+
+[[package]]
+name = "swig-assertions"
+version = "3.0.0"
+source = "git+https://github.com/anagrambuild/swig-wallet.git?rev=2f5d3b2503410a208ecd038cfaf402cd38acbf6d#2f5d3b2503410a208ecd038cfaf402cd38acbf6d"
 dependencies = [
  "pinocchio 0.9.0",
  "pinocchio-pubkey 0.3.0",
@@ -10251,6 +10287,7 @@ dependencies = [
  "dirs 5.0.1",
  "hex",
  "indicatif 0.17.11",
+ "libc",
  "openssl",
  "rand 0.8.5",
  "serde",
@@ -10260,13 +10297,25 @@ dependencies = [
  "solana-system-interface 3.2.0",
  "spl-associated-token-account",
  "spl-token",
- "swig-sdk",
+ "swig-sdk 3.0.0 (git+https://github.com/anagrambuild/swig-protocol-sdk.git?rev=005ab34f71953e852d91f9f13a1840927e42842d)",
+ "tempfile",
  "tokio",
 ]
 
 [[package]]
 name = "swig-compact-instructions"
 version = "3.0.0"
+dependencies = [
+ "bs58",
+ "pinocchio 0.9.0",
+ "pinocchio-system",
+ "solana-program 3.0.0",
+]
+
+[[package]]
+name = "swig-compact-instructions"
+version = "3.0.0"
+source = "git+https://github.com/anagrambuild/swig-wallet.git?rev=2f5d3b2503410a208ecd038cfaf402cd38acbf6d#2f5d3b2503410a208ecd038cfaf402cd38acbf6d"
 dependencies = [
  "bs58",
  "pinocchio 0.9.0",
@@ -10287,15 +10336,41 @@ dependencies = [
  "solana-sdk",
  "solana-secp256r1-program",
  "solana-system-interface 3.2.0",
- "swig",
- "swig-compact-instructions",
- "swig-state",
+ "swig 3.0.0",
+ "swig-compact-instructions 3.0.0",
+ "swig-state 3.0.0",
+ "thiserror 2.0.20",
+]
+
+[[package]]
+name = "swig-interface"
+version = "3.0.0"
+source = "git+https://github.com/anagrambuild/swig-wallet.git?rev=2f5d3b2503410a208ecd038cfaf402cd38acbf6d#2f5d3b2503410a208ecd038cfaf402cd38acbf6d"
+dependencies = [
+ "anyhow",
+ "bytemuck",
+ "solana-sdk",
+ "solana-secp256r1-program",
+ "solana-system-interface 3.2.0",
+ "swig 3.0.0 (git+https://github.com/anagrambuild/swig-wallet.git?rev=2f5d3b2503410a208ecd038cfaf402cd38acbf6d)",
+ "swig-compact-instructions 3.0.0 (git+https://github.com/anagrambuild/swig-wallet.git?rev=2f5d3b2503410a208ecd038cfaf402cd38acbf6d)",
+ "swig-state 3.0.0 (git+https://github.com/anagrambuild/swig-wallet.git?rev=2f5d3b2503410a208ecd038cfaf402cd38acbf6d)",
  "thiserror 2.0.20",
 ]
 
 [[package]]
 name = "swig-no-padding"
 version = "3.0.0"
+dependencies = [
+ "proc-macro2 1.0.106",
+ "quote 1.0.45",
+ "syn 2.0.117",
+]
+
+[[package]]
+name = "swig-no-padding"
+version = "3.0.0"
+source = "git+https://github.com/anagrambuild/swig-wallet.git?rev=2f5d3b2503410a208ecd038cfaf402cd38acbf6d#2f5d3b2503410a208ecd038cfaf402cd38acbf6d"
 dependencies = [
  "proc-macro2 1.0.106",
  "quote 1.0.45",
@@ -10329,9 +10404,38 @@ dependencies = [
  "solana-system-interface 3.2.0",
  "spl-associated-token-account",
  "spl-token",
- "swig-interface",
- "swig-state",
+ "swig-interface 3.0.0",
+ "swig-state 3.0.0",
  "test-log",
+ "thiserror 2.0.20",
+]
+
+[[package]]
+name = "swig-sdk"
+version = "3.0.0"
+source = "git+https://github.com/anagrambuild/swig-protocol-sdk.git?rev=005ab34f71953e852d91f9f13a1840927e42842d#005ab34f71953e852d91f9f13a1840927e42842d"
+dependencies = [
+ "alloy-primitives",
+ "alloy-signer",
+ "alloy-signer-local",
+ "anyhow",
+ "bs58",
+ "five8_core 0.1.2",
+ "hex",
+ "litesvm-token",
+ "secp256k1 0.31.1",
+ "solana-account-decoder-client-types",
+ "solana-address-lookup-table-interface",
+ "solana-client",
+ "solana-commitment-config",
+ "solana-compute-budget-interface",
+ "solana-program 3.0.0",
+ "solana-sdk",
+ "solana-system-interface 3.2.0",
+ "spl-associated-token-account",
+ "spl-token",
+ "swig-interface 3.0.0 (git+https://github.com/anagrambuild/swig-wallet.git?rev=2f5d3b2503410a208ecd038cfaf402cd38acbf6d)",
+ "swig-state 3.0.0 (git+https://github.com/anagrambuild/swig-wallet.git?rev=2f5d3b2503410a208ecd038cfaf402cd38acbf6d)",
  "thiserror 2.0.20",
 ]
 
@@ -10372,8 +10476,23 @@ dependencies = [
  "rand 0.9.5",
  "solana-curve25519 3.1.11",
  "solana-secp256r1-program",
- "swig-assertions",
- "swig-no-padding",
+ "swig-assertions 3.0.0",
+ "swig-no-padding 3.0.0",
+]
+
+[[package]]
+name = "swig-state"
+version = "3.0.0"
+source = "git+https://github.com/anagrambuild/swig-wallet.git?rev=2f5d3b2503410a208ecd038cfaf402cd38acbf6d#2f5d3b2503410a208ecd038cfaf402cd38acbf6d"
+dependencies = [
+ "libsecp256k1 0.7.2",
+ "murmur3",
+ "p256",
+ "pinocchio 0.9.0",
+ "pinocchio-pubkey 0.3.0",
+ "solana-curve25519 3.1.11",
+ "swig-assertions 3.0.0 (git+https://github.com/anagrambuild/swig-wallet.git?rev=2f5d3b2503410a208ecd038cfaf402cd38acbf6d)",
+ "swig-no-padding 3.0.0 (git+https://github.com/anagrambuild/swig-wallet.git?rev=2f5d3b2503410a208ecd038cfaf402cd38acbf6d)",
 ]
 
 [[package]]

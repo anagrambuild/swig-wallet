@@ -519,3 +519,219 @@ fn test_v1_secp_authority_builder_matrix() {
         counter,
     );
 }
+
+#[test]
+fn secp_child_sign_builders_transfer_and_consume_replay_state() -> anyhow::Result<()> {
+    use solana_sdk::{
+        instruction::InstructionError, signature::Keypair, transaction::TransactionError,
+    };
+    use swig_state::{authority::secp256k1::AccountsPayload, IntoBytes, SwigAuthenticateError};
+
+    for r1 in [false, true] {
+        let mut context = setup_test_context()?;
+        context.svm.warp_to_slot(10);
+        let k1 = LocalSigner::random();
+        let k1_public = k1.credential().verifying_key().to_encoded_point(false);
+        let (r1_key, r1_public) = secp256r1_key();
+        let id = rand::random::<[u8; 32]>();
+        let config = if r1 {
+            create_swig(&mut context, id, AuthorityType::Secp256r1, &r1_public)?
+        } else {
+            create_swig(
+                &mut context,
+                id,
+                AuthorityType::Secp256k1,
+                &k1_public.as_bytes()[1..],
+            )?
+        };
+        let (child, bump) = Pubkey::find_program_address(
+            &sub_account_seeds(&id, &ROOT_ROLE_ID.to_le_bytes()),
+            &program_id(),
+        );
+        let creation = if r1 {
+            CreateSubAccountInstruction::new_with_secp256r1_authority(
+                config,
+                context.default_payer.pubkey(),
+                secp256r1_signer(&r1_key),
+                10,
+                1,
+                child,
+                ROOT_ROLE_ID,
+                bump,
+                &r1_public,
+            )?
+        } else {
+            vec![CreateSubAccountInstruction::new_with_secp256k1_authority(
+                config,
+                context.default_payer.pubkey(),
+                secp256k1_signer(&k1),
+                10,
+                1,
+                child,
+                ROOT_ROLE_ID,
+                bump,
+            )?]
+        };
+        send(&mut context, creation)?;
+        context.svm.airdrop(&child, 10_000_000).unwrap();
+        let recipient = Keypair::new().pubkey();
+        context.svm.airdrop(&recipient, 1_000_000).unwrap();
+        let transfer = solana_system_interface::instruction::transfer(&child, &recipient, 1000);
+        let instructions = if r1 {
+            SubAccountSignInstruction::new_with_secp256r1_authority(
+                config,
+                child,
+                secp256r1_signer(&r1_key),
+                10,
+                2,
+                ROOT_ROLE_ID,
+                vec![transfer],
+                &r1_public,
+            )?
+        } else {
+            vec![SubAccountSignInstruction::new_with_secp256k1_authority(
+                config,
+                child,
+                secp256k1_signer(&k1),
+                10,
+                2,
+                ROOT_ROLE_ID,
+                vec![transfer],
+            )?]
+        };
+        let message = v0::Message::try_compile(
+            &context.default_payer.pubkey(),
+            &instructions,
+            &[],
+            context.svm.latest_blockhash(),
+        )?;
+        assert_eq!(message.header.num_required_signatures, 1);
+        assert_eq!(message.account_keys[0], context.default_payer.pubkey());
+        let config_index = message
+            .account_keys
+            .iter()
+            .position(|key| *key == config)
+            .unwrap();
+        assert!(
+            VersionedMessage::V0(message).is_maybe_writable_with_reserved_addresses(
+                config_index,
+                None::<&std::collections::HashSet<Pubkey>>
+            )
+        );
+        let tracked = [config, child, recipient];
+        let before = tracked.map(|key| context.svm.get_account(&key).unwrap());
+
+        // Re-sign the former read-only layout so rejection tests the write boundary.
+        let mut readonly = instructions.clone();
+        let main = readonly.last_mut().unwrap();
+        main.accounts[0].is_writable = false;
+        let payload_offset = sub_account_sign_payload_offset(main);
+        let mut metas = Vec::new();
+        for account in &main.accounts {
+            metas.extend_from_slice(
+                AccountsPayload::new(
+                    account.pubkey.to_bytes(),
+                    account.is_writable,
+                    account.is_signer,
+                )
+                .into_bytes()
+                .unwrap(),
+            );
+        }
+        let signed_data = [
+            &main.data[SubAccountSignV1Args::LEN..payload_offset],
+            &metas,
+            &10u64.to_le_bytes(),
+            &2u32.to_le_bytes(),
+        ]
+        .concat();
+        let hash = if r1 {
+            solana_sdk::keccak::hash(&signed_data).to_bytes()
+        } else {
+            let compressed = solana_sdk::hash::hash(&signed_data).to_bytes();
+            let mut encoded = [0u8; 64];
+            swig_state::authority::secp256k1::hex_encode(&compressed, &mut encoded);
+            solana_sdk::keccak::hash(&encoded).to_bytes()
+        };
+        if r1 {
+            let signature = secp256r1_signer(&r1_key)(&hash);
+            readonly[0] = solana_secp256r1_program::new_secp256r1_instruction_with_signature(
+                &hash, &signature, &r1_public,
+            );
+        } else {
+            main.data[payload_offset + 12..payload_offset + 77].copy_from_slice(&secp256k1_signer(
+                &k1,
+            )(
+                &hash
+            ));
+        }
+        let message = v0::Message::try_compile(
+            &context.default_payer.pubkey(),
+            &readonly,
+            &[],
+            context.svm.latest_blockhash(),
+        )?;
+        let transaction = VersionedTransaction::try_new(
+            VersionedMessage::V0(message),
+            &[&context.default_payer],
+        )?;
+        let error = context.svm.send_transaction(transaction).unwrap_err();
+        assert_eq!(
+            error.err,
+            TransactionError::InstructionError(
+                if r1 { 1 } else { 0 },
+                InstructionError::ReadonlyDataModified
+            )
+        );
+        assert_eq!(
+            tracked.map(|key| context.svm.get_account(&key).unwrap()),
+            before
+        );
+
+        send(&mut context, instructions.clone())?;
+        let counter = if r1 {
+            secp256r1_odometer(&context, &config)
+        } else {
+            secp256k1_odometer(&context, &config)
+        };
+        assert_eq!(counter, 2);
+        assert_eq!(
+            context.svm.get_account(&child).unwrap().lamports,
+            before[1].lamports - 1000
+        );
+        assert_eq!(
+            context.svm.get_account(&recipient).unwrap().lamports,
+            before[2].lamports + 1000
+        );
+        let after = tracked.map(|key| context.svm.get_account(&key).unwrap());
+        context.svm.expire_blockhash();
+        let message = v0::Message::try_compile(
+            &context.default_payer.pubkey(),
+            &instructions,
+            &[],
+            context.svm.latest_blockhash(),
+        )?;
+        let transaction = VersionedTransaction::try_new(
+            VersionedMessage::V0(message),
+            &[&context.default_payer],
+        )?;
+        let error = context.svm.send_transaction(transaction).unwrap_err();
+        let expected = if r1 {
+            SwigAuthenticateError::PermissionDeniedSecp256r1SignatureReused
+        } else {
+            SwigAuthenticateError::PermissionDeniedSecp256k1SignatureReused
+        };
+        assert_eq!(
+            error.err,
+            TransactionError::InstructionError(
+                if r1 { 1 } else { 0 },
+                InstructionError::Custom(expected as u32)
+            )
+        );
+        assert_eq!(
+            tracked.map(|key| context.svm.get_account(&key).unwrap()),
+            after
+        );
+    }
+    Ok(())
+}

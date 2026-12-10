@@ -1,9 +1,11 @@
 #![cfg(unix)]
 
+use swig_release::signer::ReleaseSigner;
+
 use std::{fs, os::unix::fs::PermissionsExt};
 
 use anyhow::{Context, Result};
-use solana_sdk::{pubkey::Pubkey, signature::Keypair};
+use solana_sdk::pubkey::Pubkey;
 use swig_release::buffer::{upload_buffer, UploadProfile};
 
 #[test]
@@ -31,6 +33,7 @@ test -z "${{PROPOSER_KEYPAIR:-}}"
 test -z "${{PROGRAM_AUTHORITY_KEYPAIR:-}}"
 test -z "${{GH_TOKEN:-}}"
 test -z "${{GITHUB_TOKEN:-}}"
+case "$*" in *private-rpc-credential*) exit 91 ;; esac
 observed_commitment=none
 observed_transport=none
 observed_attempts=none
@@ -40,7 +43,7 @@ while [ "$#" -gt 0 ]; do
         --keypair) payer=$2; shift 2 ;;
         --buffer) buffer=$2; shift 2 ;;
         --max-len) size=$2; shift 2 ;;
-        --url) test "$2" = https://rpc.invalid/private-rpc-credential; shift 2 ;;
+        --config) test -f "$2"; grep -q 'https://rpc.invalid/private-rpc-credential' "$2"; shift 2 ;;
         --commitment) observed_commitment=$2; shift 2 ;;
         --max-sign-attempts) observed_attempts=$2; shift 2 ;;
         --with-compute-unit-price) observed_price=$2; shift 2 ;;
@@ -71,7 +74,7 @@ exit {exit_code}
         let result = upload_buffer(
             "https://rpc.invalid/private-rpc-credential",
             profile,
-            &Keypair::new(),
+            &ReleaseSigner::generate()?,
             binary,
             &script,
             &output,
@@ -145,7 +148,7 @@ exit 1
         let error = upload_buffer(
             "https://rpc-user:rpc-password@rpc.invalid/path-canary?api-key=query-canary",
             UploadProfile::Mainnet,
-            &Keypair::new(),
+            &ReleaseSigner::generate()?,
             b"\x7fELFabc",
             &script,
             &output,
@@ -192,7 +195,7 @@ exit 1
     let error = upload_buffer(
         "https://rpc.invalid/private-rpc-credential",
         UploadProfile::Mainnet,
-        &Keypair::new(),
+        &ReleaseSigner::generate()?,
         b"\x7fELFabc",
         &script,
         &output,

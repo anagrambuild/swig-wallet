@@ -1,11 +1,11 @@
 use std::process::Command;
+use swig_release::signer::ReleaseSigner;
 
 use anyhow::Result;
-use solana_sdk::signature::Keypair;
 
 #[test]
 fn close_buffer_selects_only_the_network_signer_and_preserves_existing_output() -> Result<()> {
-    let keypair = serde_json::to_string(&Keypair::new().to_bytes().to_vec())?;
+    let keypair = serde_json::to_string(&ReleaseSigner::generate()?.to_bytes().to_vec())?;
     let directory = tempfile::tempdir()?;
     for (cluster, secret) in [
         ("mainnet", "PROPOSER_KEYPAIR"),
@@ -108,7 +108,7 @@ fn invalid_rpc_error_does_not_expose_credentials() -> Result<()> {
 
 #[test]
 fn devnet_commands_require_only_devnet_configuration() -> Result<()> {
-    let keypair = serde_json::to_string(&Keypair::new().to_bytes().to_vec())?;
+    let keypair = serde_json::to_string(&ReleaseSigner::generate()?.to_bytes().to_vec())?;
     for command in ["check-devnet", "deploy-devnet"] {
         let mut invocation = Command::new(env!("CARGO_BIN_EXE_swig-release"));
         invocation

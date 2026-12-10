@@ -169,6 +169,11 @@ pub fn create_sub_account_v1(
         )?
         .ok_or(SwigError::InvalidAuthorityNotFoundByRoleId)?;
 
+        if RoleMut::get_action_mut::<SubAccount>(role.actions, ctx.accounts.sub_account.key())?
+            .is_some()
+        {
+            return Err(SwigError::SubAccountAlreadyExists.into());
+        }
         if RoleMut::get_action_mut::<SubAccount>(role.actions, &[])?.is_none() {
             return Err(SwigError::AuthorityCannotCreateSubAccount.into());
         }
@@ -177,14 +182,14 @@ pub fn create_sub_account_v1(
     // Derive the sub-account address using the authority index as seed (keeping PDA
     // for deterministic addressing)
     let role_id_bytes = create_sub_account.args.role_id.to_le_bytes();
-    let bump_byte = [create_sub_account.args.sub_account_bump];
-    let sub_account_seeds = sub_account_seeds_with_bump(&swig_id, &role_id_bytes, &bump_byte);
-    // Check that sub_account passed in matches derived address
-    let bump = check_self_pda(
-        &sub_account_seeds,
+    let bump = find_self_pda(
+        &swig_state::swig::sub_account_seeds(&swig_id, &role_id_bytes),
         ctx.accounts.sub_account.key(),
-        SwigError::InvalidSeedSwigAccount,
+        SwigError::InvalidSeedSubAccount,
     )?;
+    if bump != create_sub_account.args.sub_account_bump {
+        return Err(SwigError::InvalidSeedSubAccount.into());
+    }
 
     // Transfer lamports to the sub_account to make it system-owned and rent-exempt
     // This follows the same pattern as swig_wallet_address creation in create_v1.rs

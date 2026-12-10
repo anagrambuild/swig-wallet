@@ -5,7 +5,6 @@
 //! provides functionality for reading and validating program account data,
 //! enforcing limits, and managing recurring limits with automatic resets.
 
-use no_padding::NoPadding;
 use pinocchio::program_error::ProgramError;
 
 use super::{Actionable, Permission};
@@ -83,8 +82,8 @@ impl From<NumericType> for u8 {
 /// This struct manages permissions and limits for interacting with specific
 /// programs. It supports different types of limits (basic, fixed, recurring)
 /// and can read and validate numeric values from program account data.
-#[repr(C, align(8))]
-#[derive(NoPadding)]
+// Stored action payloads are aligned to eight bytes on both SBF and clients.
+#[repr(C, packed(8))]
 pub struct ProgramScope {
     /// Current amount used in limit tracking
     pub current_amount: u128, // 16 bytes
@@ -107,6 +106,11 @@ pub struct ProgramScope {
     /// End index for reading balance field
     pub balance_field_end: u64, // 8 bytes - end index for reading balance
 }
+
+const _: () = {
+    assert!(core::mem::size_of::<ProgramScope>() == PROGRAM_SCOPE_BYTE_SIZE);
+    assert!(core::mem::align_of::<ProgramScope>() == 8);
+};
 
 impl ProgramScope {
     /// Creates a new basic program scope.
@@ -240,8 +244,12 @@ impl ProgramScope {
         let end = self.balance_field_end as usize;
 
         // Handle Possible NumericType fields
-        match NumericType::from_u8(self.numeric_type as u8).ok_or(ProgramError::InvalidArgument)? {
-            NumericType::U8 => unsafe {
+        match u8::try_from(self.numeric_type)
+            .ok()
+            .and_then(NumericType::from_u8)
+            .ok_or(ProgramError::InvalidArgument)?
+        {
+            NumericType::U8 => {
                 read_numeric_field!(
                     account_data,
                     start,
@@ -251,7 +259,7 @@ impl ProgramScope {
                     ProgramError::InvalidAccountData
                 )
             },
-            NumericType::U32 => unsafe {
+            NumericType::U32 => {
                 read_numeric_field!(
                     account_data,
                     start,
@@ -261,7 +269,7 @@ impl ProgramScope {
                     ProgramError::InvalidAccountData
                 )
             },
-            NumericType::U64 => unsafe {
+            NumericType::U64 => {
                 read_numeric_field!(
                     account_data,
                     start,
@@ -271,7 +279,7 @@ impl ProgramScope {
                     ProgramError::InvalidAccountData
                 )
             },
-            NumericType::U128 => unsafe {
+            NumericType::U128 => {
                 read_numeric_field!(
                     account_data,
                     start,
@@ -295,18 +303,22 @@ impl ProgramScope {
     /// * `Ok(())` - If the operation is allowed
     /// * `Err(ProgramError)` - If the operation would exceed limits
     pub fn run(&mut self, amount: u128, current_slot: Option<u64>) -> Result<(), ProgramError> {
-        match self.scope_type as u8 {
-            x if x == ProgramScopeType::Basic as u8 => Ok(()),
-            x if x == ProgramScopeType::Limit as u8 => {
+        match self.scope_type {
+            x if x == ProgramScopeType::Basic as u64 => Ok(()),
+            x if x == ProgramScopeType::Limit as u64 => {
                 // For Limit type, current_amount represents the total spent so far
                 // We need to check if adding the new amount would exceed the limit
-                if self.current_amount.saturating_add(amount) > self.limit {
+                let total = self
+                    .current_amount
+                    .checked_add(amount)
+                    .ok_or(ProgramError::ArithmeticOverflow)?;
+                if total > self.limit {
                     return Err(SwigAuthenticateError::PermissionDeniedInsufficientBalance.into());
                 }
-                self.current_amount = self.current_amount.saturating_add(amount);
+                self.current_amount = total;
                 Ok(())
             },
-            x if x == ProgramScopeType::RecurringLimit as u8 => {
+            x if x == ProgramScopeType::RecurringLimit as u64 => {
                 if self.window == 0 {
                     return Err(ProgramError::InvalidArgument);
                 }
@@ -323,12 +335,16 @@ impl ProgramScope {
 
                 // Check if the requested amount plus what's already spent would exceed the
                 // limit
-                if self.current_amount.saturating_add(amount) > self.limit {
+                let total = self
+                    .current_amount
+                    .checked_add(amount)
+                    .ok_or(ProgramError::ArithmeticOverflow)?;
+                if total > self.limit {
                     return Err(SwigAuthenticateError::PermissionDeniedInsufficientBalance.into());
                 }
 
                 // Increase the spent amount
-                self.current_amount = self.current_amount.saturating_add(amount);
+                self.current_amount = total;
                 Ok(())
             },
             _ => Err(SwigAuthenticateError::InvalidDataPayload.into()),
@@ -441,11 +457,29 @@ impl<'a> Actionable<'a> for ProgramScope {
             return Ok(false);
         }
 
-        let scope_type = u64::from_le_bytes([
-            data[112], data[113], data[114], data[115], data[116], data[117], data[118], data[119],
-        ]) as u8;
-        let window = &data[32..40];
-
-        Ok(scope_type != ProgramScopeType::RecurringLimit as u8 || window != [0u8; 8])
+        let word = |offset: usize| -> Result<u64, ProgramError> {
+            let bytes = data[offset..offset + 8]
+                .try_into()
+                .map_err(|_| ProgramError::InvalidAccountData)?;
+            Ok(u64::from_le_bytes(bytes))
+        };
+        let scope_type = word(112)?;
+        let width = match word(120)? {
+            0 => 1,
+            1 => 4,
+            2 => 8,
+            3 => 16,
+            _ => return Ok(false),
+        };
+        let start = word(128)?;
+        let end = word(136)?;
+        Ok(scope_type <= ProgramScopeType::RecurringLimit as u64
+            && (scope_type != ProgramScopeType::RecurringLimit as u64 || word(32)? != 0)
+            && ((start == 0 && end == 0) || end.checked_sub(start) == Some(width)))
     }
+}
+
+#[cfg(test)]
+mod spending_overflow {
+    include!("../../tests/unit/program_scope_overflow.rs");
 }

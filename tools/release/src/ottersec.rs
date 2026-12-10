@@ -225,7 +225,7 @@ pub async fn submit_ottersec(
             "remote",
             "submit-job",
             "--url",
-            &rpc.url(),
+            "mainnet",
             "--program-id",
             &program.to_string(),
             "--uploader",

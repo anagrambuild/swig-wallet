@@ -206,7 +206,7 @@ pub fn sub_account_sign_v2(
 
     let sign = SubAccountSignV2::from_instruction_bytes(data)?;
 
-    let swig_address = {
+    let (swig_address, claimer) = {
         let swig_account_data = unsafe { ctx.accounts.swig.borrow_mut_data_unchecked() };
         if unsafe { *swig_account_data.get_unchecked(0) } != Discriminator::SwigConfigAccount as u8
         {
@@ -233,7 +233,10 @@ pub fn sub_account_sign_v2(
         let (role, _) = role_opt.unwrap();
 
         authorize_scoped_v2(&role, Permission::SubAccountV2Sign, sign.args.subacc_id)?;
-        swig_address
+        (
+            swig_address,
+            swig_state::tail::rent_claimer::read_strict(parts.tail)?.copied(),
+        )
     };
     let mut isolation = IsolationGuard::new(all_accounts);
     isolation.capture_signers(ctx.accounts.sub_account.key())?;
@@ -266,11 +269,19 @@ pub fn sub_account_sign_v2(
     let signer = seeds.as_slice();
     for ix in ix_iter {
         if let Ok(instruction) = ix {
-            instruction.execute(
-                all_accounts,
-                ctx.accounts.sub_account.key(),
-                &[signer.into()],
-            )?;
+            if let Some(claimer) = &claimer {
+                super::sign_v2::rent_claim::execute_sub_account_with_rent_claim(
+                    &instruction,
+                    &[signer.into()],
+                    all_accounts,
+                    ctx.accounts.swig.key(),
+                    ctx.accounts.sub_account.key(),
+                    claimer,
+                )?;
+            } else {
+                instruction.execute(&[signer.into()])?;
+            }
+            assert_system_account_invariants(ctx.accounts.sub_account)?;
         } else {
             return Err(SwigError::InstructionExecutionError.into());
         }

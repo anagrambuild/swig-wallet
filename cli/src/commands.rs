@@ -34,18 +34,94 @@ pub fn create_swig_instance(
     authority_kp: String,
     fee_payer_string: Option<String>,
 ) -> Result<()> {
-    let fee_payer = Keypair::from_base58_string(&fee_payer_string.unwrap_or(authority_kp.clone()));
-    let (client_role, fee_payer) = match authority_type {
-        AuthorityType::Ed25519 => {
-            let authority_kp = Keypair::from_base58_string(&authority_kp);
-            let authority = Pubkey::from_str(&authority)?;
-
-            (
-                Box::new(Ed25519ClientRole::new(authority)) as Box<dyn ClientRole>,
-                authority_kp,
-            )
+    let fee_payer = match fee_payer_string {
+        Some(key) => Keypair::try_from_base58_string(&key),
+        None if matches!(
+            authority_type,
+            AuthorityType::Ed25519 | AuthorityType::Ed25519Session
+        ) =>
+        {
+            Keypair::try_from_base58_string(&authority_kp)
         },
-        AuthorityType::Secp256k1 => {
+        None => return Err(anyhow!("A Solana fee payer is required for this authority")),
+    }
+    .map_err(|_| anyhow!("An Ed25519 fee payer key is required"))?;
+    let expected = if matches!(
+        authority_type,
+        AuthorityType::Ed25519 | AuthorityType::Ed25519Session
+    ) && !authority.is_empty()
+    {
+        Some(Pubkey::from_str(&authority)?)
+    } else {
+        None
+    };
+    let (client_role, authority_signer) =
+        build_cli_role(ctx, authority_type, &authority_kp, expected)?;
+    // Use Box::leak to create static references (similar to interactive mode)
+    let fee_payer_static: &mut Keypair = Box::leak(Box::new(fee_payer));
+    let authority_keypair_static: Option<&Keypair> =
+        authority_signer.map(|key| &*Box::leak(Box::new(key)));
+
+    let wallet = SwigWallet::new(
+        swig_id,
+        client_role,
+        fee_payer_static,
+        ctx.rpc_url.clone(),
+        authority_keypair_static,
+    )?;
+
+    ctx.wallet = Some(Box::new(wallet));
+    ctx.payer = fee_payer_static.insecure_clone();
+    ctx.authority = authority_keypair_static.map(Keypair::insecure_clone);
+
+    Ok(())
+}
+
+pub(crate) fn build_cli_role(
+    ctx: &SwigCliContext,
+    authority_type: AuthorityType,
+    authority_kp: &str,
+    expected_ed25519_key: Option<Pubkey>,
+) -> Result<(Box<dyn ClientRole>, Option<Keypair>)> {
+    let session_key = ctx
+        .session_signer
+        .as_ref()
+        .map(Signer::pubkey)
+        .unwrap_or_default()
+        .to_bytes();
+    let result = match authority_type {
+        AuthorityType::Ed25519 | AuthorityType::Ed25519Session => {
+            let root = Keypair::try_from_base58_string(authority_kp)
+                .map_err(|_| anyhow!("Invalid Ed25519 authority key"))?;
+            if let Some(expected) = expected_ed25519_key {
+                anyhow::ensure!(
+                    expected == root.pubkey(),
+                    "Authority keypair does not match selected authority"
+                );
+            }
+            if authority_type == AuthorityType::Ed25519 {
+                (
+                    Box::new(Ed25519ClientRole::new(root.pubkey())) as Box<dyn ClientRole>,
+                    Some(root),
+                )
+            } else {
+                let role = swig_sdk::Ed25519SessionClientRole::new(
+                    swig_sdk::authority::ed25519::CreateEd25519SessionAuthority::new(
+                        root.pubkey().to_bytes(),
+                        session_key,
+                        ctx.session_max_slots,
+                    ),
+                );
+                (
+                    Box::new(role) as Box<dyn ClientRole>,
+                    ctx.session_signer
+                        .as_ref()
+                        .map(Keypair::insecure_clone)
+                        .or(Some(root)),
+                )
+            }
+        },
+        AuthorityType::Secp256k1 | AuthorityType::Secp256k1Session => {
             let wallet = LocalSigner::from_str(&authority_kp)?;
             let eth_pubkey = wallet
                 .credential()
@@ -69,15 +145,30 @@ pub fn create_swig_instance(
                 sig
             };
 
-            (
+            let key: [u8; 64] = eth_pubkey[1..]
+                .try_into()
+                .map_err(|_| anyhow!("Invalid K1 public key length"))?;
+            let role: Box<dyn ClientRole> = if authority_type == AuthorityType::Secp256k1 {
                 Box::new(Secp256k1ClientRole::new(
-                    eth_pubkey[1..].to_vec().into_boxed_slice(),
+                    key.to_vec().into_boxed_slice(),
                     Box::new(sign_fn),
-                )) as Box<dyn ClientRole>,
-                fee_payer.insecure_clone(),
-            )
+                ))
+            } else {
+                Box::new(swig_sdk::Secp256k1SessionClientRole::new(
+                    swig_sdk::authority::secp256k1::CreateSecp256k1SessionAuthority::new(
+                        key,
+                        session_key,
+                        ctx.session_max_slots,
+                    ),
+                    Box::new(sign_fn),
+                ))
+            };
+            let signer = (authority_type == AuthorityType::Secp256k1Session)
+                .then(|| ctx.session_signer.as_ref().map(Keypair::insecure_clone))
+                .flatten();
+            (role, signer)
         },
-        AuthorityType::Secp256r1 => {
+        AuthorityType::Secp256r1 | AuthorityType::Secp256r1Session => {
             // For Secp256r1, the authority_kp should be a hex string of the DER private key
             let clean_authority = authority_kp.trim_start_matches("0x");
             let der_bytes = hex::decode(clean_authority)
@@ -112,36 +203,30 @@ pub fn create_swig_instance(
                 signature
             };
 
-            (
+            let role: Box<dyn ClientRole> = if authority_type == AuthorityType::Secp256r1 {
                 Box::new(Secp256r1ClientRole::new(
                     compressed_pubkey,
                     Box::new(sign_fn),
-                )) as Box<dyn ClientRole>,
-                fee_payer.insecure_clone(),
-            )
+                ))
+            } else {
+                Box::new(swig_sdk::client_role::Secp256r1SessionClientRole::new(
+                    swig_sdk::authority::secp256r1::CreateSecp256r1SessionAuthority::new(
+                        compressed_pubkey,
+                        session_key,
+                        ctx.session_max_slots,
+                    ),
+                    Box::new(sign_fn),
+                ))
+            };
+            let signer = (authority_type == AuthorityType::Secp256r1Session)
+                .then(|| ctx.session_signer.as_ref().map(Keypair::insecure_clone))
+                .flatten();
+            (role, signer)
         },
         _ => return Err(anyhow!("Unsupported authority type")),
     };
 
-    // Use Box::leak to create static references (similar to interactive mode)
-    let fee_payer_static: &mut Keypair = Box::leak(Box::new(fee_payer));
-    let authority_keypair_static: &mut Keypair =
-        Box::leak(Box::new(fee_payer_static.insecure_clone()));
-
-    let wallet = SwigWallet::new(
-        swig_id,
-        client_role,
-        fee_payer_static,
-        ctx.rpc_url.clone(),
-        Some(authority_keypair_static),
-    )
-    .unwrap();
-
-    ctx.wallet = Some(Box::new(wallet));
-    ctx.payer = fee_payer_static.insecure_clone();
-    ctx.authority = Some(authority_keypair_static.insecure_clone());
-
-    Ok(())
+    Ok(result)
 }
 
 pub fn parse_permission_from_json(permission_json: &Value) -> Result<Permission> {
@@ -188,7 +273,13 @@ pub fn parse_permission_from_json(permission_json: &Value) -> Result<Permission>
                 anyhow!("Target account is required for program scope permission")
             })?;
             let numeric_type = permission_json["numericType"].as_u64().unwrap_or(0);
-            let limit = permission_json["limit"].as_u64();
+            let limit = match permission_json.get("limit") {
+                None | Some(Value::Null) => None,
+                Some(Value::String(value)) => Some(value.parse::<u128>()?),
+                Some(value) => Some(u128::from(value.as_u64().ok_or_else(|| {
+                    anyhow!("Expected an unsigned integer limit or exact decimal string")
+                })?)),
+            };
             let window = permission_json["window"].as_u64();
             let balance_field_start = permission_json["balanceFieldStart"].as_u64();
             let balance_field_end = permission_json["balanceFieldEnd"].as_u64();
@@ -204,11 +295,16 @@ pub fn parse_permission_from_json(permission_json: &Value) -> Result<Permission>
             })
         },
         Some("subAccount") => {
-            let sub_account = permission_json["subAccount"]
-                .as_str()
-                .ok_or_else(|| anyhow!("Sub-account is required for sub-account permission"))?;
+            if let Some(value) = permission_json.get("subAccount") {
+                let address = value
+                    .as_str()
+                    .ok_or_else(|| anyhow!("Expected a base58 sub-account address"))?;
+                if Pubkey::from_str(address)? != Pubkey::default() {
+                    return Err(anyhow!("New sub-account permissions must be unbound"));
+                }
+            }
             Ok(Permission::SubAccount {
-                sub_account: sub_account.as_bytes().try_into().unwrap(),
+                sub_account: [0; 32],
             })
         },
         Some("solDestination") => {
@@ -254,7 +350,50 @@ pub fn parse_permission_from_json(permission_json: &Value) -> Result<Permission>
     }
 }
 
+pub(crate) fn require_session_signer(
+    ctx: &SwigCliContext,
+    authority_type: AuthorityType,
+) -> Result<()> {
+    if matches!(
+        authority_type,
+        AuthorityType::Ed25519Session
+            | AuthorityType::Secp256k1Session
+            | AuthorityType::Secp256r1Session
+    ) && ctx.session_signer.is_none()
+    {
+        return Err(anyhow!(
+            "Session operations require --session-keypair for the active session signer"
+        ));
+    }
+    Ok(())
+}
+
 pub fn run_command_mode(ctx: &mut SwigCliContext, cmd: Command) -> Result<()> {
+    match &cmd {
+        Command::AddAuthority { authority_type, .. }
+        | Command::RemoveAuthority { authority_type, .. }
+        | Command::UpdateAuthority { authority_type, .. }
+        | Command::CreateSubAccount { authority_type, .. }
+        | Command::TransferFromSubAccount { authority_type, .. }
+        | Command::ToggleSubAccount { authority_type, .. }
+        | Command::WithdrawFromSubAccount { authority_type, .. }
+        | Command::AddAuthorizationLock { authority_type, .. }
+        | Command::RemoveAuthorizationLock { authority_type, .. } => {
+            let authority_type = parse_authority_type(
+                authority_type
+                    .as_ref()
+                    .unwrap_or(&ctx.config.default_authority.authority_type)
+                    .clone(),
+            )?;
+            require_session_signer(ctx, authority_type)?;
+        },
+        Command::Create { .. }
+        | Command::View { .. }
+        | Command::Balance { .. }
+        | Command::GetRoleId { .. }
+        | Command::ListAuthorizationLocks { .. }
+        | Command::Generate { .. } => {},
+    }
     match cmd {
         Command::Create {
             authority_type,
@@ -297,6 +436,7 @@ pub fn run_command_mode(ctx: &mut SwigCliContext, cmd: Command) -> Result<()> {
             id,
             new_authority,
             new_authority_type,
+            max_session_slots,
             permissions,
         } => {
             let swig_id = format!("{:0<32}", id).as_bytes()[..32].try_into().unwrap();
@@ -315,6 +455,20 @@ pub fn run_command_mode(ctx: &mut SwigCliContext, cmd: Command) -> Result<()> {
                 })
                 .collect::<Result<Vec<_>>>()?;
 
+            let new_authority =
+                new_authority.ok_or_else(|| anyhow!("New authority is required"))?;
+            let new_authority_type =
+                new_authority_type.ok_or_else(|| anyhow!("New authority type is required"))?;
+
+            let new_authority_type = parse_authority_type(new_authority_type)?;
+            let bytes = if new_authority_type == AuthorityType::Secp256k1Session {
+                crate::interactive::format_authority(&new_authority, &new_authority_type)?
+            } else {
+                crate::format_authority(&new_authority, &new_authority_type)?
+            };
+            let authority_bytes =
+                crate::encode_authority_grant(new_authority_type, bytes, max_session_slots)?;
+
             create_swig_instance(
                 ctx,
                 swig_id,
@@ -326,14 +480,6 @@ pub fn run_command_mode(ctx: &mut SwigCliContext, cmd: Command) -> Result<()> {
                 authority_kp.unwrap_or_else(|| ctx.config.default_authority.authority_kp.clone()),
                 fee_payer,
             )?;
-
-            let new_authority =
-                new_authority.ok_or_else(|| anyhow!("New authority is required"))?;
-            let new_authority_type =
-                new_authority_type.ok_or_else(|| anyhow!("New authority type is required"))?;
-
-            let new_authority_type = parse_authority_type(new_authority_type)?;
-            let authority_bytes = crate::format_authority(&new_authority, &new_authority_type)?;
 
             ctx.wallet.as_mut().unwrap().add_authority(
                 new_authority_type,
@@ -895,8 +1041,8 @@ pub fn run_command_mode(ctx: &mut SwigCliContext, cmd: Command) -> Result<()> {
                         .to_bytes(&group, PointConversionForm::COMPRESSED, &mut ctx)
                         .map_err(|e| anyhow!("Failed to serialize public key: {}", e))?;
 
-                    let prviate_key_pem = signing_key
-                        .private_key_to_pem()
+                    let private_key_der = signing_key
+                        .private_key_to_der()
                         .map_err(|e| anyhow!("Failed to serialize private key: {}", e))?;
 
                     match output_format.as_str() {
@@ -906,7 +1052,7 @@ pub fn run_command_mode(ctx: &mut SwigCliContext, cmd: Command) -> Result<()> {
                                 serde_json::json!({
                                     "authority_type": "Secp256r1Session",
                                     "public_key": hex::encode(&pubkey_bytes),
-                                    "private_key": hex::encode(&prviate_key_pem),
+                                    "private_key": hex::encode(&private_key_der),
                                     "note": "For session authorities, you'll also need a separate fee payer keypair"
                                 })
                             );
@@ -914,7 +1060,7 @@ pub fn run_command_mode(ctx: &mut SwigCliContext, cmd: Command) -> Result<()> {
                         "text" => {
                             println!("Secp256r1Session Keypair:");
                             println!("Public Key (compressed): {}", hex::encode(&pubkey_bytes));
-                            println!("Private Key (PEM): {}", hex::encode(&prviate_key_pem));
+                            println!("Private Key (DER): {}", hex::encode(&private_key_der));
                             println!(
                                 "Note: For session authorities, you'll also need a separate fee \
                                  payer keypair"

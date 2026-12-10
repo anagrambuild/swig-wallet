@@ -494,6 +494,120 @@ fn test_stake_with_unlimited_permission_v2() {
     );
 }
 
+/// A full withdrawal closes the Stake-owned account by draining its rent and
+/// principal and truncating its data. StakeAll must permit that terminal state.
+#[test]
+fn test_stake_all_full_withdrawal_closes_account_v2() {
+    let context = TestContext::new();
+    let stake_account = Keypair::new();
+    let destination = Keypair::new();
+    let root_authority = Keypair::new();
+    let bob = Keypair::new();
+    let id = rand::random::<[u8; 32]>();
+
+    let (swig_account, swig_wallet_address) = setup_bounded_role_wallet(
+        &context,
+        &root_authority,
+        &bob,
+        vec![
+            ClientAction::Program(Program {
+                program_id: STAKE_PROGRAM_ID.to_bytes(),
+            }),
+            ClientAction::StakeAll(StakeAll {}),
+        ],
+        id,
+    )
+    .expect("Failed to set up StakeAll role");
+
+    create_initialized_stake_account(&context, &stake_account, &swig_wallet_address, 100_000_000)
+        .expect("Failed to create wallet-controlled stake account");
+
+    let stake_before = context
+        .client
+        .get_account(&stake_account.pubkey())
+        .expect("Failed to read stake account");
+    assert_eq!(stake_before.owner, STAKE_PROGRAM_ID);
+    assert_eq!(&stake_before.data[..4], &1u32.to_le_bytes());
+    assert_eq!(&stake_before.data[44..76], swig_wallet_address.as_ref());
+    let full_balance = stake_before.lamports;
+    let (result, delta) = withdraw_through_swig(
+        &context,
+        &swig_account,
+        &swig_wallet_address,
+        &bob,
+        &stake_account.pubkey(),
+        &destination.pubkey(),
+        full_balance,
+    );
+
+    assert!(result.is_ok(), "StakeAll full close failed: {result:?}");
+    assert_eq!(
+        delta, full_balance,
+        "destination must receive rent and principal"
+    );
+    assert_eq!(
+        context.client.get_balance(&stake_account.pubkey()).unwrap(),
+        0,
+        "closed stake account must be drained"
+    );
+}
+
+/// The terminal-state exception is specific to StakeAll; a bounded stake
+/// role must not bypass the integrity check by draining the account.
+#[test]
+fn test_stake_limit_full_withdrawal_is_rolled_back_v2() {
+    let context = TestContext::new();
+    let stake_account = Keypair::new();
+    let destination = Keypair::new();
+    let root_authority = Keypair::new();
+    let bob = Keypair::new();
+    let id = rand::random::<[u8; 32]>();
+
+    let (swig_account, swig_wallet_address) = setup_bounded_role_wallet(
+        &context,
+        &root_authority,
+        &bob,
+        vec![
+            ClientAction::Program(Program {
+                program_id: STAKE_PROGRAM_ID.to_bytes(),
+            }),
+            ClientAction::StakeLimit(StakeLimit {
+                amount: 200_000_000,
+            }),
+        ],
+        id,
+    )
+    .expect("Failed to set up bounded stake role");
+
+    create_initialized_stake_account(&context, &stake_account, &swig_wallet_address, 100_000_000)
+        .expect("Failed to create wallet-controlled stake account");
+
+    let full_balance = context
+        .client
+        .get_balance(&stake_account.pubkey())
+        .expect("Failed to read stake balance");
+    let (result, delta) = withdraw_through_swig(
+        &context,
+        &swig_account,
+        &swig_wallet_address,
+        &bob,
+        &stake_account.pubkey(),
+        &destination.pubkey(),
+        full_balance,
+    );
+
+    assert!(
+        format!("{result:?}").contains(SWIG_ACCOUNT_DATA_MODIFIED_ERROR),
+        "bounded stake full close must fail the integrity check: {result:?}"
+    );
+    assert_eq!(delta, 0, "rejected close must not credit the destination");
+    assert_eq!(
+        context.client.get_balance(&stake_account.pubkey()).unwrap(),
+        full_balance,
+        "rejected close must preserve the stake account"
+    );
+}
+
 /// `StakeLimit` caps total stake movement: within-limit succeeds, over-limit is
 /// rejected and moves no lamports.
 #[test]

@@ -64,6 +64,13 @@ pub fn run_interactive_mode(ctx: &mut SwigCliContext) -> Result<()> {
                 _ => unreachable!(),
             }
         } else {
+            if matches!(selection, 0 | 1 | 2 | 4 | 6) {
+                let wallet = ctx
+                    .wallet
+                    .as_ref()
+                    .ok_or_else(|| anyhow!("Wallet unavailable"))?;
+                crate::commands::require_session_signer(ctx, wallet.current_role.authority_type)?;
+            }
             match selection {
                 0 => add_authority_interactive(ctx)?,
                 1 => remove_authority_interactive(ctx)?,
@@ -106,199 +113,24 @@ fn create_wallet_interactive(ctx: &mut SwigCliContext) -> Result<()> {
 
     let authority_type = get_authority_type()?;
 
-    let client_role = match authority_type {
-        AuthorityType::Ed25519 => {
-            let authority_keypair = Password::with_theme(&ColorfulTheme::default())
-                .with_prompt("Enter authority keypair")
-                .interact()?;
-
-            let authority = Keypair::from_base58_string(&authority_keypair);
-            let authority_pubkey = authority.pubkey();
-            println!("Authority public key: {}", authority_pubkey);
-
-            Box::new(Ed25519ClientRole::new(authority_pubkey)) as Box<dyn ClientRole>
-        },
-        AuthorityType::Secp256k1 | AuthorityType::Secp256k1Session => {
-            let authority_keypair = Password::with_theme(&ColorfulTheme::default())
-                .with_prompt("Enter Secp256k1 authority keypair")
-                .interact()?;
-
-            let wallet = LocalSigner::from_str(&authority_keypair)?;
-
-            let eth_pubkey = wallet
-                .credential()
-                .verifying_key()
-                .to_encoded_point(false)
-                .to_bytes();
-
-            let eth_address = Address::from_raw_public_key(&eth_pubkey[1..]);
-
-            println!("Wallet: {:?}", wallet);
-            println!("Eth pubkey: {:?}", eth_pubkey);
-            println!("Eth address: {:?}", eth_address);
-            let secp_pubkey = wallet.address().to_checksum_buffer(None);
-
-            let sign_fn = move |payload: &[u8]| -> [u8; 65] {
-                let mut hash = [0u8; 32];
-                hash.copy_from_slice(&payload[..32]);
-                let hash = B256::from(hash);
-                let tsig = wallet
-                    .sign_hash_sync(&hash)
-                    .map_err(|_| SwigError::InvalidSecp256k1)
-                    .unwrap()
-                    .as_bytes();
-                let mut sig = [0u8; 65];
-                sig.copy_from_slice(&tsig);
-                sig
-            };
-
-            if authority_type == AuthorityType::Secp256k1 {
-                Box::new(Secp256k1ClientRole::new(
-                    eth_pubkey[1..].to_vec().into_boxed_slice(),
-                    Box::new(sign_fn),
-                )) as Box<dyn ClientRole>
-            } else {
-                let create_session_authority = CreateSecp256k1SessionAuthority::new(
-                    eth_pubkey[1..].to_vec().try_into().unwrap(),
-                    [0; 32], // session key
-                    100,     // max session length
-                );
-                Box::new(Secp256k1SessionClientRole::new(
-                    create_session_authority,
-                    Box::new(sign_fn),
-                )) as Box<dyn ClientRole>
-            }
-        },
-        AuthorityType::Secp256r1 => {
-            let authority_keypair = Password::with_theme(&ColorfulTheme::default())
-                .with_prompt("Enter Secp256r1 authority keypair (PEM format in hex)")
-                .interact()?;
-
-            let pem_decoded = hex::decode(authority_keypair)
-                .map_err(|_| anyhow!("Invalid hex format for Secp256r1 keypair"))?;
-
-            let signing_key = openssl::ec::EcKey::private_key_from_pem(&pem_decoded)
-                .map_err(|_| anyhow!("Invalid PEM format for Secp256r1 keypair"))?;
-
-            // Get the compressed public key
-            let group = openssl::ec::EcGroup::from_curve_name(openssl::nid::Nid::X9_62_PRIME256V1)
-                .map_err(|_| anyhow!("Failed to create EC group"))?;
-            let mut ctx = openssl::bn::BigNumContext::new()
-                .map_err(|_| anyhow!("Failed to create BigNum context"))?;
-            let pubkey_bytes = signing_key
-                .public_key()
-                .to_bytes(
-                    &group,
-                    openssl::ec::PointConversionForm::COMPRESSED,
-                    &mut ctx,
-                )
-                .map_err(|_| anyhow!("Failed to get public key bytes"))?;
-
-            let compressed_pubkey: [u8; 33] = pubkey_bytes
-                .try_into()
-                .map_err(|_| anyhow!("Invalid public key length"))?;
-
-            // Proper signing function using solana_secp256r1_program
-            let signing_key_clone = signing_key.clone();
-            let signing_fn = Box::new(move |message_hash: &[u8]| -> [u8; 64] {
-                use solana_secp256r1_program::sign_message;
-                let signature = sign_message(
-                    message_hash,
-                    &signing_key_clone.private_key_to_der().unwrap(),
-                )
-                .unwrap();
-                signature
-            });
-
-            Box::new(Secp256r1ClientRole::new(compressed_pubkey, signing_fn)) as Box<dyn ClientRole>
-        },
-        AuthorityType::Secp256r1Session => {
-            let authority_keypair = Password::with_theme(&ColorfulTheme::default())
-                .with_prompt("Enter Secp256r1 authority keypair (DER format in hex)")
-                .interact()?;
-
-            // Parse the Secp256r1 keypair (DER format in hex)
-            let clean_keypair = authority_keypair.trim_start_matches("0x");
-            let der_bytes = hex::decode(clean_keypair)
-                .map_err(|_| anyhow!("Invalid hex format for Secp256r1 keypair"))?;
-
-            // Create an EcKey from the DER bytes
-            let signing_key = openssl::ec::EcKey::private_key_from_der(&der_bytes)
-                .map_err(|_| anyhow!("Invalid DER format for Secp256r1 keypair"))?;
-
-            // Get the compressed public key
-            let group = openssl::ec::EcGroup::from_curve_name(openssl::nid::Nid::X9_62_PRIME256V1)
-                .map_err(|_| anyhow!("Failed to create EC group"))?;
-            let mut ctx = openssl::bn::BigNumContext::new()
-                .map_err(|_| anyhow!("Failed to create BigNum context"))?;
-            let pubkey_bytes = signing_key
-                .public_key()
-                .to_bytes(
-                    &group,
-                    openssl::ec::PointConversionForm::COMPRESSED,
-                    &mut ctx,
-                )
-                .map_err(|_| anyhow!("Failed to get public key bytes"))?;
-
-            let compressed_pubkey: [u8; 33] = pubkey_bytes
-                .try_into()
-                .map_err(|_| anyhow!("Invalid public key length"))?;
-
-            let create_session_authority = CreateSecp256r1SessionAuthority::new(
-                compressed_pubkey,
-                [0; 32], // session key
-                100,     // max session length
-            );
-
-            // Proper signing function using solana_secp256r1_program
-            let signing_key_clone = signing_key.clone();
-            let sign_fn = move |payload: &[u8]| -> [u8; 64] {
-                let signature = solana_secp256r1_program::sign_message(
-                    payload,
-                    &signing_key_clone.private_key_to_der().unwrap(),
-                )
-                .unwrap();
-                signature
-            };
-
-            Box::new(Secp256r1SessionClientRole::new(
-                create_session_authority,
-                Box::new(sign_fn),
-            )) as Box<dyn ClientRole>
-        },
-        _ => todo!(),
-    };
-
-    let fee_payer_str = Password::with_theme(&ColorfulTheme::default())
-        .with_prompt("Enter Fee payer keypair (Solana Ed25519 keypair in base58 format)")
+    let key: String = Password::with_theme(&ColorfulTheme::default())
+        .with_prompt("Enter authority private key")
         .interact()?;
-    let fee_payer_keypair = Keypair::from_base58_string(&fee_payer_str);
-
-    let fee_payer_static: &mut Keypair = Box::leak(Box::new(fee_payer_keypair));
-
-    // For Secp256k1 and Secp256r1 authorities, we don't need the authority keypair
-    // as a transaction signer since the signature is provided in the
-    // instruction data
-    let authority_keypair_static: Option<&Keypair> = match authority_type {
-        AuthorityType::Ed25519 | AuthorityType::Ed25519Session => {
-            Some(Box::leak(Box::new(fee_payer_static.insecure_clone())))
-        },
-        _ => None,
-    };
-
-    let wallet = SwigWallet::new(
+    let payer: String = Password::with_theme(&ColorfulTheme::default())
+        .with_prompt("Enter fee payer keypair (base58)")
+        .interact()?;
+    crate::commands::create_swig_instance(
+        ctx,
         swig_id,
-        client_role,
-        fee_payer_static,
-        "http://localhost:8899".to_string(),
-        authority_keypair_static,
-    )
-    .unwrap();
-
-    wallet.display_swig()?;
-
-    ctx.wallet = Some(Box::new(wallet));
-    ctx.payer = fee_payer_static.insecure_clone();
+        authority_type,
+        String::new(),
+        key,
+        Some(payer),
+    )?;
+    ctx.wallet
+        .as_ref()
+        .ok_or_else(|| anyhow!("Wallet unavailable"))?
+        .display_swig()?;
 
     Ok(())
 }
@@ -336,6 +168,21 @@ fn add_authority_interactive(ctx: &mut SwigCliContext) -> Result<()> {
         }
     }
 
+    let max_slots = if matches!(
+        authority_type,
+        AuthorityType::Ed25519Session
+            | AuthorityType::Secp256k1Session
+            | AuthorityType::Secp256r1Session
+    ) {
+        Some(
+            Input::<u64>::with_theme(&ColorfulTheme::default())
+                .with_prompt("Maximum session duration in slots")
+                .interact_text()?,
+        )
+    } else {
+        None
+    };
+    let authority = crate::encode_authority_grant(authority_type, authority, max_slots)?;
     let permissions = get_permissions_interactive()?;
 
     let signature =
@@ -590,185 +437,19 @@ fn switch_authority_interactive(ctx: &mut SwigCliContext) -> Result<()> {
         .with_prompt("Enter authority role ID")
         .interact_text()?;
 
-    let authority_types = vec![
-        "Ed25519 (Recommended for standard usage)",
-        "Secp256k1 (For Ethereum/Bitcoin compatibility)",
-        "Secp256r1 (For passkey/WebAuthn support)",
-        "Ed25519Session (For temporary session-based auth)",
-        "Secp256k1Session (For temporary session-based auth with Ethereum/Bitcoin)",
-        "Secp256r1Session (For temporary session-based auth with passkey/WebAuthn)",
-    ];
-
-    let authority_type_idx = Select::with_theme(&ColorfulTheme::default())
-        .with_prompt("Choose authority type")
-        .items(&authority_types)
-        .default(0)
+    let authority_type = get_authority_type()?;
+    crate::commands::require_session_signer(ctx, authority_type)?;
+    let key: String = Password::with_theme(&ColorfulTheme::default())
+        .with_prompt("Enter authority private key")
         .interact()?;
-
-    let authority_type = match authority_type_idx {
-        0 => AuthorityType::Ed25519,
-        1 => AuthorityType::Secp256k1,
-        2 => AuthorityType::Secp256r1,
-        3 => AuthorityType::Ed25519Session,
-        4 => AuthorityType::Secp256k1Session,
-        5 => AuthorityType::Secp256r1Session,
-        _ => unreachable!(),
-    };
-
-    let authority_keypair = Password::with_theme(&ColorfulTheme::default())
-        .with_prompt("Enter authority keypair")
-        .interact()?;
-
-    let role_id = u32::from_str(&role_id)?;
-
-    let authority = Keypair::from_base58_string(&authority_keypair);
-    let authority_pubkey = authority.pubkey();
-
-    let client_role: Box<dyn ClientRole> = match authority_type {
-        AuthorityType::Ed25519 => {
-            let pubkey = authority_pubkey;
-            println!("Authority: {}", authority_pubkey);
-            println!("Authority type: {:?}", authority_type);
-            println!("Authority pubkey: {}", pubkey);
-            Box::new(Ed25519ClientRole::new(pubkey))
-        },
-        AuthorityType::Ed25519Session => {
-            let create_session_authority = CreateEd25519SessionAuthority::new(
-                authority_pubkey.to_bytes(),
-                authority_pubkey.to_bytes(),
-                100,
-            );
-            Box::new(swig_sdk::Ed25519SessionClientRole::new(
-                create_session_authority,
-            ))
-        },
-        AuthorityType::Secp256r1 => {
-            let authority_keypair = Password::with_theme(&ColorfulTheme::default())
-                .with_prompt("Enter Secp256r1 authority keypair (DER format in hex)")
-                .interact()?;
-
-            // Parse the Secp256r1 keypair (DER format in hex)
-            let clean_keypair = authority_keypair.trim_start_matches("0x");
-            let der_bytes = hex::decode(clean_keypair)
-                .map_err(|_| anyhow!("Invalid hex format for Secp256r1 keypair"))?;
-
-            // Create an EcKey from the DER bytes
-            let signing_key = openssl::ec::EcKey::private_key_from_der(&der_bytes)
-                .map_err(|_| anyhow!("Invalid DER format for Secp256r1 keypair"))?;
-
-            // Get the compressed public key
-            let group = openssl::ec::EcGroup::from_curve_name(openssl::nid::Nid::X9_62_PRIME256V1)
-                .map_err(|_| anyhow!("Failed to create EC group"))?;
-            let mut ctx = openssl::bn::BigNumContext::new()
-                .map_err(|_| anyhow!("Failed to create BigNum context"))?;
-            let pubkey_bytes = signing_key
-                .public_key()
-                .to_bytes(
-                    &group,
-                    openssl::ec::PointConversionForm::COMPRESSED,
-                    &mut ctx,
-                )
-                .map_err(|_| anyhow!("Failed to get public key bytes"))?;
-
-            let compressed_pubkey: [u8; 33] = pubkey_bytes
-                .try_into()
-                .map_err(|_| anyhow!("Invalid public key length"))?;
-
-            // Proper signing function using solana_secp256r1_program
-            let signing_key_clone = signing_key.clone();
-            let sign_fn = move |payload: &[u8]| -> [u8; 64] {
-                let signature = solana_secp256r1_program::sign_message(
-                    payload,
-                    &signing_key_clone.private_key_to_der().unwrap(),
-                )
-                .unwrap();
-                signature
-            };
-
-            println!("Authority type: {:?}", authority_type);
-            println!("Authority pubkey: 0x{}", hex::encode(compressed_pubkey));
-            Box::new(Secp256r1ClientRole::new(
-                compressed_pubkey,
-                Box::new(sign_fn),
-            ))
-        },
-        AuthorityType::Secp256r1Session => {
-            let authority_keypair = Password::with_theme(&ColorfulTheme::default())
-                .with_prompt("Enter Secp256r1 authority keypair (DER format in hex)")
-                .interact()?;
-
-            // Parse the Secp256r1 keypair (DER format in hex)
-            let clean_keypair = authority_keypair.trim_start_matches("0x");
-            let der_bytes = hex::decode(clean_keypair)
-                .map_err(|_| anyhow!("Invalid hex format for Secp256r1 keypair"))?;
-
-            // Create an EcKey from the DER bytes
-            let signing_key = openssl::ec::EcKey::private_key_from_der(&der_bytes)
-                .map_err(|_| anyhow!("Invalid DER format for Secp256r1 keypair"))?;
-
-            // Get the compressed public key
-            let group = openssl::ec::EcGroup::from_curve_name(openssl::nid::Nid::X9_62_PRIME256V1)
-                .map_err(|_| anyhow!("Failed to create EC group"))?;
-            let mut ctx = openssl::bn::BigNumContext::new()
-                .map_err(|_| anyhow!("Failed to create BigNum context"))?;
-            let pubkey_bytes = signing_key
-                .public_key()
-                .to_bytes(
-                    &group,
-                    openssl::ec::PointConversionForm::COMPRESSED,
-                    &mut ctx,
-                )
-                .map_err(|_| anyhow!("Failed to get public key bytes"))?;
-
-            let compressed_pubkey: [u8; 33] = pubkey_bytes
-                .try_into()
-                .map_err(|_| anyhow!("Invalid public key length"))?;
-
-            let create_session_authority = CreateSecp256r1SessionAuthority::new(
-                compressed_pubkey,
-                [0; 32], // session key
-                100,     // max session length
-            );
-
-            // Proper signing function using solana_secp256r1_program
-            let signing_key_clone = signing_key.clone();
-            let sign_fn = move |payload: &[u8]| -> [u8; 64] {
-                let signature = solana_secp256r1_program::sign_message(
-                    payload,
-                    &signing_key_clone.private_key_to_der().unwrap(),
-                )
-                .unwrap();
-                signature
-            };
-
-            println!("✓ Secp256r1 session authority keypair parsed successfully");
-            println!(
-                "Note: You now need to provide a separate Solana Ed25519 keypair for transaction \
-                 fees"
-            );
-
-            let fee_payer_kp_str = Password::with_theme(&ColorfulTheme::default())
-                .with_prompt("Enter Fee payer keypair (Solana Ed25519 keypair in base58 format)")
-                .interact()?;
-            let fee_payer_keypair = Keypair::from_base58_string(&fee_payer_kp_str);
-
-            Box::new(Secp256r1SessionClientRole::new(
-                create_session_authority,
-                Box::new(sign_fn),
-            )) as Box<dyn ClientRole>
-        },
-        _ => {
-            return Err(anyhow!("Session-based authorities not supported for root"));
-        },
-    };
-
-    // Store the authority keypair in the context
-    ctx.authority = Some(authority.insecure_clone());
-
+    let (client_role, signer) = crate::commands::build_cli_role(ctx, authority_type, &key, None)?;
+    let signer = signer.map(|key| &*Box::leak(Box::new(key)));
     ctx.wallet
         .as_mut()
-        .unwrap()
-        .switch_authority(role_id, client_role, None)?;
+        .ok_or_else(|| anyhow!("Wallet unavailable"))?
+        .switch_authority(role_id.parse()?, client_role, signer)?;
+    ctx.authority = signer.map(Keypair::insecure_clone);
+
     Ok(())
 }
 
@@ -796,7 +477,7 @@ fn transfer_interactive(ctx: &mut SwigCliContext) -> Result<()> {
         .interact_text()?;
 
     let transfer_instruction = transfer(
-        &ctx.wallet.as_ref().unwrap().get_swig_account()?,
+        &ctx.wallet.as_ref().unwrap().get_swig_wallet_address()?,
         &Pubkey::from_str(&recipient)?,
         amount,
     );
@@ -1023,7 +704,7 @@ pub fn get_permissions_interactive() -> Result<Vec<Permission>> {
 
                 let program_id = match program_idx {
                     0 => spl_token::ID,
-                    1 => todo!("Token2022 program ID"), // Add Token2022 program ID when available
+                    1 => crate::TOKEN_2022_PROGRAM_ID,
                     _ => unreachable!(),
                 };
 
@@ -1040,7 +721,7 @@ pub fn get_permissions_interactive() -> Result<Vec<Permission>> {
                     .interact()?;
 
                 let (limit, window) = if has_limit {
-                    let limit: u64 = Input::with_theme(&ColorfulTheme::default())
+                    let limit: u128 = Input::with_theme(&ColorfulTheme::default())
                         .with_prompt("Enter transfer limit amount")
                         .interact_text()?;
 
@@ -1067,9 +748,33 @@ pub fn get_permissions_interactive() -> Result<Vec<Permission>> {
             11 => Permission::SubAccount {
                 sub_account: [0; 32],
             },
-            12 => Permission::Stake {
-                amount: 0,
-                recurring: None,
+            12 => {
+                // Get the stake allowance
+                let amount: u64 = Input::with_theme(&ColorfulTheme::default())
+                    .with_prompt("Enter stake amount limit (in lamports)")
+                    .interact_text()?;
+
+                // Check if recurring
+                let is_recurring = Confirm::with_theme(&ColorfulTheme::default())
+                    .with_prompt("Make this a recurring limit?")
+                    .default(false)
+                    .interact()?;
+
+                let recurring = if is_recurring {
+                    let window: u64 = Input::with_theme(&ColorfulTheme::default())
+                        .with_prompt("Enter time window in slots")
+                        .interact_text()?;
+                    if window == 0 {
+                        return Err(anyhow!(
+                            "A recurring stake window must contain at least one slot"
+                        ));
+                    }
+                    Some(RecurringConfig::new(window))
+                } else {
+                    None
+                };
+
+                Permission::Stake { amount, recurring }
             },
             13 => Permission::StakeAll,
             14 => {
@@ -1154,6 +859,13 @@ pub fn authorization_locks_interactive(ctx: &mut SwigCliContext) -> Result<()> {
         .default(0)
         .interact()?;
 
+    if matches!(selection, 2 | 3 | 4) {
+        let wallet = ctx
+            .wallet
+            .as_ref()
+            .ok_or_else(|| anyhow!("Wallet unavailable"))?;
+        crate::commands::require_session_signer(ctx, wallet.current_role.authority_type)?;
+    }
     let wallet = ctx.wallet.as_mut().unwrap();
     match selection {
         0 => print_authorization_locks(wallet, false)?,
@@ -1301,24 +1013,7 @@ pub fn format_authority(authority: &str, authority_type: &AuthorityType) -> Resu
             Ok(authority.to_bytes().to_vec())
         },
         AuthorityType::Secp256k1 | AuthorityType::Secp256k1Session => {
-            // For Secp256k1, the authority should be a hex string of the public key
-            // Remove 0x prefix if present
-            let clean_authority = authority.trim_start_matches("0x");
-
-            // Parse as hex bytes
-            let authority_bytes = hex::decode(clean_authority)
-                .map_err(|_| anyhow!("Invalid hex string for Secp256k1 authority"))?;
-
-            // For Secp256k1, we expect the uncompressed public key without the 0x04 prefix
-            if authority_bytes.len() == 65 && authority_bytes[0] == 0x04 {
-                // Remove the 0x04 prefix
-                Ok(authority_bytes[1..].to_vec())
-            } else if authority_bytes.len() == 64 {
-                // Already in the correct format
-                Ok(authority_bytes)
-            } else {
-                Err(anyhow!("Invalid Secp256k1 public key format"))
-            }
+            crate::format_authority(authority, authority_type)
         },
         AuthorityType::Secp256r1 | AuthorityType::Secp256r1Session => {
             // For Secp256r1, the authority should be a hex string of the compressed public

@@ -1,8 +1,17 @@
 use std::{
     collections::VecDeque,
     fs,
-    sync::{Arc, Mutex},
+    io::{BufRead, BufReader, Read, Write},
+    net::TcpListener,
+    process::Command,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex,
+    },
+    thread,
+    time::{Duration, Instant},
 };
+use swig_release::signer::ReleaseSigner;
 
 use anyhow::{Context, Result};
 use async_trait::async_trait;
@@ -11,10 +20,7 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use solana_loader_v3_interface::{instruction, state::UpgradeableLoaderState};
 use solana_sdk::{
-    account::Account,
-    commitment_config::CommitmentConfig,
-    pubkey::Pubkey,
-    signature::{Keypair, Signer},
+    account::Account, commitment_config::CommitmentConfig, pubkey::Pubkey, signature::Signer,
     transaction::Transaction,
 };
 use solana_sdk_ids::{bpf_loader_upgradeable, system_program};
@@ -44,6 +50,7 @@ struct TestRpc {
     requests: Arc<Mutex<Vec<(RpcRequest, Value)>>>,
     status: Value,
     fail_on: Option<RpcRequest>,
+    genesis: Value,
 }
 
 #[async_trait]
@@ -57,6 +64,7 @@ impl RpcSender for TestRpc {
             return Err(std::io::Error::other("private-rpc-credential").into());
         }
         match request {
+            RpcRequest::GetGenesisHash => Ok(self.genesis.clone()),
             RpcRequest::GetMultipleAccounts => Ok(self
                 .reads
                 .lock()
@@ -77,7 +85,7 @@ impl RpcSender for TestRpc {
 
 struct Fixture {
     config: ReleaseConfig,
-    proposer: Keypair,
+    proposer: ReleaseSigner,
     program: Account,
     data: Account,
     multisig: Account,
@@ -90,7 +98,7 @@ struct Fixture {
 
 impl Fixture {
     fn new(binary_len: usize, capacity: usize) -> Result<Self> {
-        let proposer = Keypair::new();
+        let proposer = ReleaseSigner::generate()?;
         let squads_program = Pubkey::new_unique();
         let create_key = Pubkey::new_unique();
         let (multisig, bump) = get_multisig_pda(&create_key, Some(&squads_program));
@@ -225,6 +233,7 @@ impl Fixture {
                 requests: self.requests.clone(),
                 status,
                 fail_on,
+                genesis: json!(swig_release::ottersec::MAINNET_GENESIS_HASH),
             },
             RpcClientConfig::with_commitment(CommitmentConfig::confirmed()),
         )
@@ -256,6 +265,133 @@ fn account_response(accounts: &[Account]) -> Value {
 
 fn confirmed() -> Value {
     json!({"context":{"slot":50},"value":[{"slot":50,"confirmations":1,"err":null,"status":{"Ok":null},"confirmationStatus":"confirmed"}]})
+}
+
+#[test]
+fn cli_check_rejects_insufficient_capacity_before_emitting_preflight() -> Result<()> {
+    for capacity in [99, 100, 101] {
+        let fixture = Fixture::new(100, capacity)?;
+        let directory = tempfile::tempdir()?;
+        let binary_path = directory.path().join("swig.so");
+        let manifest_path = directory.path().join("verification.json");
+        fs::write(&binary_path, &fixture.binary)?;
+        fs::write(&manifest_path, serde_json::to_vec(&fixture.manifest)?)?;
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let rpc_url = format!("http://{}", listener.local_addr()?);
+        listener.set_nonblocking(true)?;
+        let done = Arc::new(AtomicBool::new(false));
+        let server_done = done.clone();
+        let sender = TestRpc {
+            inner: MockSender::new_with_mocks("succeeds", Mocks::default()),
+            reads: Mutex::new(fixture.reads().into()),
+            requests: fixture.requests.clone(),
+            status: confirmed(),
+            fail_on: None,
+            genesis: json!(swig_release::ottersec::MAINNET_GENESIS_HASH),
+        };
+        let server = thread::spawn(move || -> Result<()> {
+            let runtime = tokio::runtime::Runtime::new()?;
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while !server_done.load(Ordering::Relaxed) {
+                anyhow::ensure!(Instant::now() < deadline, "CLI RPC fixture timed out");
+                let (stream, _) = match listener.accept() {
+                    Ok(connection) => connection,
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(1));
+                        continue;
+                    },
+                    Err(error) => return Err(error.into()),
+                };
+                stream.set_nonblocking(false)?;
+                stream.set_read_timeout(Some(Duration::from_secs(5)))?;
+                stream.set_write_timeout(Some(Duration::from_secs(5)))?;
+                let mut reader = BufReader::new(stream);
+                let mut content_length = None;
+                loop {
+                    let mut line = String::new();
+                    anyhow::ensure!(reader.read_line(&mut line)? > 0, "Truncated HTTP header");
+                    if line == "\r\n" {
+                        break;
+                    }
+                    if let Some((name, value)) = line.split_once(':') {
+                        if name.eq_ignore_ascii_case("content-length") {
+                            content_length = Some(value.trim().parse::<usize>()?);
+                        }
+                    }
+                }
+                let mut bytes = vec![0; content_length.context("Missing content length")?];
+                reader.read_exact(&mut bytes)?;
+                let request: Value = serde_json::from_slice(&bytes)?;
+                let method = match request["method"].as_str() {
+                    Some("getGenesisHash") => RpcRequest::GetGenesisHash,
+                    Some("getVersion") => RpcRequest::GetVersion,
+                    Some("getMultipleAccounts") => RpcRequest::GetMultipleAccounts,
+                    Some("getMinimumBalanceForRentExemption") => {
+                        RpcRequest::GetMinimumBalanceForRentExemption
+                    },
+                    method => anyhow::bail!("Unexpected RPC method: {method:?}"),
+                };
+                let result = runtime.block_on(sender.send(method, request["params"].clone()))?;
+                let response = serde_json::to_vec(&json!({
+                    "jsonrpc": "2.0", "id": request["id"], "result": result
+                }))?;
+                write!(reader.get_mut(), "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", response.len())?;
+                reader.get_mut().write_all(&response)?;
+            }
+            Ok(())
+        });
+        let output = Command::new(env!("CARGO_BIN_EXE_swig-release"))
+            .env_clear()
+            .env("SOLANA_RPC_URL", rpc_url)
+            .env(
+                "SQUADS_PROGRAM_ID",
+                fixture.config.squads_program.to_string(),
+            )
+            .env(
+                "SQUADS_MULTISIG_ADDRESS",
+                fixture.config.multisig.to_string(),
+            )
+            .env("SQUADS_VAULT_INDEX", fixture.config.vault_index.to_string())
+            .env("SWIG_PROGRAM_ID", fixture.config.program.to_string())
+            .env(
+                "PROPOSER_KEYPAIR",
+                serde_json::to_string(&fixture.proposer.to_bytes().to_vec())?,
+            )
+            .arg("check")
+            .arg("--binary")
+            .arg(binary_path)
+            .arg("--verification")
+            .arg(manifest_path)
+            .output();
+        done.store(true, Ordering::Relaxed);
+        server
+            .join()
+            .map_err(|_| anyhow::anyhow!("CLI RPC fixture panicked"))??;
+        let output = output?;
+        let stderr = String::from_utf8(output.stderr)?;
+        if capacity < fixture.binary.len() {
+            assert!(!output.status.success());
+            assert!(
+                stderr.contains("Program capacity is 99 bytes; binary needs 100 bytes"),
+                "{stderr}"
+            );
+            assert!(!stderr.contains("Preflight passed"));
+            assert!(output.stdout.is_empty());
+        } else {
+            assert!(output.status.success(), "{stderr}");
+            assert!(stderr.contains("Preflight passed"));
+            let receipt: release::CheckReceipt = serde_json::from_slice(&output.stdout)?;
+            assert_eq!(receipt.program_capacity_bytes, capacity);
+            assert_eq!(receipt.binary_bytes, 100);
+        }
+        assert!(!fixture
+            .requests
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(request, _)| *request == RpcRequest::SendTransaction));
+    }
+    Ok(())
 }
 
 #[tokio::test]
@@ -607,6 +743,71 @@ async fn failed_uncertain_or_unverified_extension_keeps_recovery_signature_and_s
                     .count(),
                 2
             );
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn release_entrypoints_reject_wrong_or_unreadable_genesis_before_account_reads() -> Result<()>
+{
+    for propose in [false, true] {
+        for failure in [false, true] {
+            let fixture = Fixture::new(256, 256)?;
+            let rpc = RpcClient::new_sender(
+                TestRpc {
+                    inner: MockSender::new_with_mocks("succeeds", Mocks::default()),
+                    reads: Mutex::new(VecDeque::new()),
+                    requests: fixture.requests.clone(),
+                    status: Value::Null,
+                    fail_on: failure.then_some(RpcRequest::GetGenesisHash),
+                    genesis: json!(solana_sdk::hash::Hash::new_unique().to_string()),
+                },
+                RpcClientConfig::with_commitment(CommitmentConfig::confirmed()),
+            );
+            let error = if propose {
+                release::propose(
+                    &rpc,
+                    &fixture.config,
+                    &fixture.proposer,
+                    &fixture.binary,
+                    release::ProposalRequest {
+                        buffer: Pubkey::new_unique(),
+                        transaction_index: 8,
+                        source_commit: fixture.manifest.commit.clone(),
+                        tag: "v1.0.0".into(),
+                        verification: fixture.manifest.clone(),
+                        verification_instruction_sha256: String::new(),
+                    },
+                )
+                .await
+                .err()
+                .context("wrong cluster unexpectedly accepted")?
+            } else {
+                release::check(
+                    &rpc,
+                    &fixture.config,
+                    &fixture.proposer,
+                    &fixture.binary,
+                    &fixture.manifest,
+                )
+                .await
+                .err()
+                .context("wrong cluster unexpectedly accepted")?
+            };
+            let message = format!("{error:#}");
+            assert_eq!(
+                message,
+                if failure {
+                    "Could not read cluster genesis hash"
+                } else {
+                    "Release RPC is not on mainnet"
+                }
+            );
+            assert!(!message.contains("private-rpc-credential"));
+            let requests = fixture.requests.lock().unwrap();
+            assert_eq!(requests.len(), 1);
+            assert_eq!(requests[0].0, RpcRequest::GetGenesisHash);
         }
     }
     Ok(())

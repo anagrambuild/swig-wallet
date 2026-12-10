@@ -33,6 +33,24 @@ pub struct TokenRecurringLimit {
 }
 
 impl TokenRecurringLimit {
+    pub(super) fn valid_stored_layout(data: &[u8]) -> Result<bool, ProgramError> {
+        if data.len() != Self::LEN {
+            return Ok(false);
+        }
+
+        let limit = u64::from_le_bytes(
+            data[40..48]
+                .try_into()
+                .map_err(|_| ProgramError::InvalidAccountData)?,
+        );
+        let current = u64::from_le_bytes(
+            data[48..56]
+                .try_into()
+                .map_err(|_| ProgramError::InvalidAccountData)?,
+        );
+        Ok(data[32..40] != [0; 8] && current <= limit)
+    }
+
     /// Processes a token operation and updates the remaining limit.
     ///
     /// If the time window has expired, the limit is reset before processing

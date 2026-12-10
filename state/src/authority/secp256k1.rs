@@ -220,13 +220,14 @@ impl Authority for Secp256k1SessionAuthority {
     fn set_into_bytes(create_data: &[u8], bytes: &mut [u8]) -> Result<(), ProgramError> {
         let create = unsafe { CreateSecp256k1SessionAuthority::load_unchecked(create_data)? };
         let authority = unsafe { Secp256k1SessionAuthority::load_mut_unchecked(bytes)? };
-        let compressed = if create.public_key[33..] == [0; 31] {
-            let mut compressed_key = [0u8; 33];
-            compressed_key.copy_from_slice(&create.public_key[..33]);
-            compressed_key
-        } else {
-            compress(&create.public_key)
-        };
+        let compressed =
+            if matches!(create.public_key[0], 2 | 3) && create.public_key[33..] == [0; 31] {
+                let mut compressed_key = [0u8; 33];
+                compressed_key.copy_from_slice(&create.public_key[..33]);
+                compressed_key
+            } else {
+                compress(&create.public_key)
+            };
         authority.public_key = compressed;
         authority.signature_odometer = 0;
         authority.session_key = create.session_key;
@@ -301,11 +302,10 @@ impl AuthorityInfo for Secp256k1SessionAuthority {
         if slot > self.current_session_expiration {
             return Err(SwigAuthenticateError::PermissionDeniedSessionExpired.into());
         }
-        ed25519_authenticate(
-            account_infos,
-            authority_payload[0] as usize,
-            &self.session_key,
-        )
+        let [index] = authority_payload else {
+            return Err(SwigAuthenticateError::InvalidAuthorityPayload.into());
+        };
+        ed25519_authenticate(account_infos, usize::from(*index), &self.session_key)
     }
 
     fn start_session(
@@ -317,7 +317,9 @@ impl AuthorityInfo for Secp256k1SessionAuthority {
         if duration > self.max_session_age {
             return Err(SwigAuthenticateError::InvalidSessionDuration.into());
         }
-        self.current_session_expiration = current_slot + duration;
+        self.current_session_expiration = current_slot
+            .checked_add(duration)
+            .ok_or(SwigAuthenticateError::InvalidSessionDuration)?;
         self.session_key = session_key;
         Ok(())
     }

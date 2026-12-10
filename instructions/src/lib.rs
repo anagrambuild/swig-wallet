@@ -65,55 +65,9 @@ pub struct InstructionInspection<'a> {
 }
 
 impl<'a> InstructionHolder<'a> {
-    pub fn execute(
-        &self,
-        all_accounts: &'a [AccountInfo],
-        swig_key: &Pubkey,
-        swig_signer: &[Signer],
-    ) -> ProgramResult {
-        if self.program_id == &pinocchio_system::ID
-            && self.data.len() >= 12
-            && unsafe { self.data.get_unchecked(0..4) == [2, 0, 0, 0] }
-            && self
-                .accounts
-                .first()
-                .is_some_and(|account| account.pubkey == swig_key)
-        {
-            let [from_index, to_index, ..] = self.indexes else {
-                return Err(InstructionError::InvalidAccountCount.into());
-            };
-            // Check if the "from" account (swig_key) is system-owned or program-owned
-            let from_account = unsafe { all_accounts.get_unchecked(*from_index as usize) };
-
-            if from_account.owner() == &pinocchio_system::ID {
-                // For system-owned PDAs (new swig_wallet_address accounts),
-                // use proper CPI with signer seeds
-                unsafe {
-                    invoke_signed_unchecked(
-                        &self.borrow(),
-                        self.cpi_accounts.as_slice(),
-                        swig_signer,
-                    )
-                }
-            } else {
-                // For program-owned accounts (old swig accounts),
-                // use direct lamport manipulation for backwards compatibility
-                let amount = u64::from_le_bytes(
-                    unsafe { self.data.get_unchecked(4..12) }
-                        .try_into()
-                        .map_err(|_| ProgramError::InvalidInstructionData)?,
-                );
-                let account1 = unsafe { all_accounts.get_unchecked(*from_index as usize) };
-                let account2 = unsafe { all_accounts.get_unchecked(*to_index as usize) };
-                unsafe {
-                    *account1.borrow_mut_lamports_unchecked() -= amount;
-                    *account2.borrow_mut_lamports_unchecked() += amount;
-                }
-            }
-        } else {
-            unsafe {
-                invoke_signed_unchecked(&self.borrow(), self.cpi_accounts.as_slice(), swig_signer)
-            }
+    pub fn execute(&self, swig_signer: &[Signer]) -> ProgramResult {
+        unsafe {
+            invoke_signed_unchecked(&self.borrow(), self.cpi_accounts.as_slice(), swig_signer)
         }
         Ok(())
     }

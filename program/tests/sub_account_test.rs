@@ -368,15 +368,17 @@ fn test_close_v1_swig_checks_live_children_with_stored_and_legacy_counts() {
         .unwrap();
         send_single(&mut context, &root, close_child).unwrap();
         assert_eq!(active_sub_account_count(&context, &swig_key), 0);
+        let wallet_rent = context.svm.minimum_balance_for_rent_exemption(0);
         let return_funds = solana_system_interface::instruction::transfer(
             &wallet,
             &root.pubkey(),
-            context.svm.get_account(&wallet).unwrap().lamports,
+            context.svm.get_account(&wallet).unwrap().lamports - wallet_rent,
         );
         let signed_return =
             SignV2Instruction::new_ed25519(swig_key, wallet, root.pubkey(), return_funds, 0)
                 .unwrap();
         send_single(&mut context, &root, signed_return).unwrap();
+        assert_eq!(context.svm.get_balance(&wallet), Some(wallet_rent));
         send_single(&mut context, &root, close).unwrap();
         assert_eq!(
             context.svm.get_account(&swig_key).unwrap().data,
@@ -585,13 +587,16 @@ fn test_close_sub_account_v1_sweeps_lamports_and_unblocks_parent_close() {
     assert!(child_action.is_some(), "V1 action must retain a tombstone");
 
     let wallet_lamports = context.svm.get_account(&wallet).unwrap().lamports;
-    let drain = solana_system_interface::instruction::transfer(
+    let wallet_rent = context.svm.minimum_balance_for_rent_exemption(0);
+    let withdraw = solana_system_interface::instruction::transfer(
         &wallet,
         &destination.pubkey(),
-        wallet_lamports,
+        wallet_lamports - wallet_rent,
     );
-    let sign = SignV2Instruction::new_ed25519(swig_key, wallet, root.pubkey(), drain, 0).unwrap();
+    let sign =
+        SignV2Instruction::new_ed25519(swig_key, wallet, root.pubkey(), withdraw, 0).unwrap();
     send_single(&mut context, &root, sign).unwrap();
+    assert_eq!(context.svm.get_balance(&wallet), Some(wallet_rent));
     context.svm.expire_blockhash();
     send_single(&mut context, &root, close_parent).unwrap();
     assert_eq!(
@@ -1695,6 +1700,48 @@ fn test_withdraw_token_from_sub_account() {
         initial_token_amount,
     )
     .unwrap();
+    let before =
+        [swig_key, sub_account, sub_account_ata, swig_ata].map(|key| context.svm.get_account(&key));
+    for count in [7, 8] {
+        let mut ix = WithdrawFromSubAccountInstruction::new_token_with_ed25519_authority(
+            swig_key,
+            root_authority.pubkey(),
+            context.default_payer.pubkey(),
+            sub_account,
+            swig_wallet_address,
+            sub_account_ata,
+            swig_ata,
+            spl_token::id(),
+            0,
+            initial_token_amount,
+        )
+        .unwrap();
+        ix.accounts.truncate(count);
+        let message = v0::Message::try_compile(
+            &context.default_payer.pubkey(),
+            &[ix],
+            &[],
+            context.svm.latest_blockhash(),
+        )
+        .unwrap();
+        let tx = VersionedTransaction::try_new(
+            VersionedMessage::V0(message),
+            &[&context.default_payer, &root_authority],
+        )
+        .unwrap();
+        assert_eq!(
+            context.svm.send_transaction(tx).unwrap_err().err,
+            TransactionError::InstructionError(
+                0,
+                InstructionError::Custom(swig::error::SwigError::InvalidAccountsLength as u32)
+            )
+        );
+        assert_eq!(
+            [swig_key, sub_account, sub_account_ata, swig_ata]
+                .map(|key| context.svm.get_account(&key)),
+            before
+        );
+    }
     let withdraw_result = withdraw_token_from_sub_account(
         &mut context,
         &swig_key,
@@ -1945,4 +1992,185 @@ fn test_all_and_sub_account_permission_can_create_sub_account() {
         sub_account_data.lamports,
         minimum_balance
     );
+}
+
+#[test]
+fn disabled_child_cannot_be_created_again_into_an_unused_slot() {
+    let mut context = setup_test_context().unwrap();
+    let root = Keypair::new();
+    let delegate = Keypair::new();
+    let id = rand::random();
+    let (swig, _) = create_swig_ed25519(&mut context, &root, id).unwrap();
+    context.svm.airdrop(&root.pubkey(), 1_000_000_000).unwrap();
+    context
+        .svm
+        .airdrop(&delegate.pubkey(), 1_000_000_000)
+        .unwrap();
+    add_authority_with_ed25519_root(
+        &mut context,
+        &swig,
+        &root,
+        AuthorityConfig {
+            authority_type: AuthorityType::Ed25519,
+            authority: delegate.pubkey().as_ref(),
+        },
+        vec![
+            ClientAction::SubAccount(SubAccount::new_for_creation()),
+            ClientAction::SubAccount(SubAccount::new_for_creation()),
+        ],
+    )
+    .unwrap();
+    let child = create_sub_account(&mut context, &swig, &delegate, 1, id).unwrap();
+
+    toggle_sub_account(&mut context, &swig, &child, &root, 1, 0, false).unwrap();
+    let before = context.svm.get_account(&swig).unwrap();
+    let balance = context.svm.get_account(&child).unwrap();
+    let (_, bump) =
+        Pubkey::find_program_address(&sub_account_seeds(&id, &1u32.to_le_bytes()), &program_id());
+    let ix = CreateSubAccountInstruction::new_with_ed25519_authority(
+        swig,
+        delegate.pubkey(),
+        delegate.pubkey(),
+        child,
+        1,
+        bump,
+    )
+    .unwrap();
+    context.svm.expire_blockhash();
+    let error = send_single(&mut context, &delegate, ix).unwrap_err();
+    assert!(
+        format!("{error:?}").contains(&format!(
+            "Custom({})",
+            swig::error::SwigError::SubAccountAlreadyExists as u32
+        )),
+        "{error:?}"
+    );
+    assert_eq!(context.svm.get_account(&swig).unwrap(), before);
+    assert_eq!(context.svm.get_account(&child).unwrap(), balance);
+    assert_eq!(active_sub_account_count(&context, &swig), 1);
+}
+
+#[test]
+fn configured_v1_child_rent_survives_maximum_withdrawal() {
+    for configured in [false, true] {
+        let mut context = setup_test_context().unwrap();
+        let (swig, root, delegate, id) =
+            setup_test_with_sub_account_authority(&mut context).unwrap();
+        let child = create_sub_account(&mut context, &swig, &delegate, 1, id).unwrap();
+        if configured {
+            set_rent_claimer_with_ed25519(&mut context, &swig, &root, 0, Pubkey::new_unique())
+                .unwrap();
+        }
+        context.svm.airdrop(&child, 1_000_000).unwrap();
+        let reserve = if configured {
+            context.svm.minimum_balance_for_rent_exemption(0)
+        } else {
+            0
+        };
+        let balance = context.svm.get_account(&child).unwrap().lamports;
+        if configured {
+            let before = context.svm.get_account(&swig).unwrap();
+            let err = withdraw_from_sub_account(
+                &mut context,
+                &swig,
+                &child,
+                &root,
+                0,
+                balance - reserve + 1,
+            )
+            .unwrap_err();
+            assert!(
+                format!("{err:?}").contains(&format!(
+                    "custom program error: 0x{:x}",
+                    swig_state::SwigAuthenticateError::PermissionDeniedInsufficientBalance as u32
+                )),
+                "{err:?}"
+            );
+            assert_eq!(context.svm.get_account(&child).unwrap().lamports, balance);
+            assert_eq!(context.svm.get_account(&swig).unwrap(), before);
+        }
+        withdraw_from_sub_account(&mut context, &swig, &child, &root, 0, balance - reserve)
+            .unwrap();
+        assert_eq!(
+            context.svm.get_account(&child).map_or(0, |a| a.lamports),
+            reserve
+        );
+    }
+}
+
+#[test]
+fn closing_legacy_duplicate_child_bindings_retires_every_record() {
+    let mut context = setup_test_context().unwrap();
+    let root = Keypair::new();
+    let delegate = Keypair::new();
+    let id = rand::random();
+    let (swig, _) = create_swig_ed25519(&mut context, &root, id).unwrap();
+    context.svm.airdrop(&root.pubkey(), 1_000_000_000).unwrap();
+    context
+        .svm
+        .airdrop(&delegate.pubkey(), 1_000_000_000)
+        .unwrap();
+    add_authority_with_ed25519_root(
+        &mut context,
+        &swig,
+        &root,
+        AuthorityConfig {
+            authority_type: AuthorityType::Ed25519,
+            authority: delegate.pubkey().as_ref(),
+        },
+        vec![
+            ClientAction::SubAccount(SubAccount::new_for_creation()),
+            ClientAction::SubAccount(SubAccount::new_for_creation()),
+        ],
+    )
+    .unwrap();
+    let child = create_sub_account(&mut context, &swig, &delegate, 1, id).unwrap();
+
+    // Inject the historical duplicate binding so this close test also works
+    // after creation itself is hardened against recreating an existing child.
+    let mut account = context.svm.get_account(&swig).unwrap();
+    let parts = Swig::split_parts_mut(&mut account.data).unwrap();
+    let role = Swig::get_mut_role(1, parts.roles).unwrap().unwrap();
+    let stride = Action::LEN + SubAccount::LEN;
+    let (first, second) = role.actions.split_at_mut(stride);
+    second[Action::LEN..stride].copy_from_slice(&first[Action::LEN..stride]);
+    context.svm.set_account(swig, account).unwrap();
+    toggle_sub_account(&mut context, &swig, &child, &root, 1, 0, false).unwrap();
+    strip_active_count_tail(&mut context, &swig);
+    let (wallet, _) =
+        Pubkey::find_program_address(&swig_wallet_address_seeds(swig.as_ref()), &program_id());
+    let child_balance = context.svm.get_account(&child).unwrap().lamports;
+    let before = context.svm.get_account(&wallet).unwrap().lamports;
+    let ix = CloseSubAccountV1Instruction::new_with_ed25519_authority(
+        swig,
+        root.pubkey(),
+        child,
+        wallet,
+        None,
+        root.pubkey(),
+        0,
+        1,
+    )
+    .unwrap();
+    send_single(&mut context, &root, ix).unwrap();
+    assert_eq!(active_sub_account_count(&context, &swig), 0);
+    assert_eq!(
+        context.svm.get_account(&wallet).unwrap().lamports,
+        before + child_balance
+    );
+    let account = context.svm.get_account(&swig).unwrap();
+    let state = SwigWithRoles::from_bytes(&account.data).unwrap();
+    let role = state.get_role(1).unwrap().unwrap();
+    assert!(role
+        .get_action::<SubAccount>(child.as_ref())
+        .unwrap()
+        .is_none());
+    let mut count = 0;
+    for action in role.actions.chunks_exact(Action::LEN + SubAccount::LEN) {
+        let binding = unsafe { SubAccount::load_unchecked(&action[Action::LEN..]).unwrap() };
+        assert_eq!(binding.sub_account, CLOSED_SUB_ACCOUNT);
+        assert!(!binding.enabled);
+        count += 1;
+    }
+    assert_eq!(count, 2);
 }

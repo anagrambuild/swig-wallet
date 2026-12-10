@@ -3,6 +3,7 @@ use std::{
     fs,
     sync::{Arc, Mutex},
 };
+use swig_release::signer::ReleaseSigner;
 
 use anyhow::{Context, Result};
 use async_trait::async_trait;
@@ -10,10 +11,7 @@ use base64::{engine::general_purpose::STANDARD, Engine};
 use serde_json::{json, Value};
 use solana_loader_v3_interface::{instruction, state::UpgradeableLoaderState};
 use solana_sdk::{
-    account::Account,
-    commitment_config::CommitmentConfig,
-    pubkey::Pubkey,
-    signature::{Keypair, Signer},
+    account::Account, commitment_config::CommitmentConfig, pubkey::Pubkey, signature::Signer,
     transaction::Transaction,
 };
 use solana_sdk_ids::{bpf_loader_upgradeable, system_program};
@@ -73,7 +71,7 @@ impl RpcSender for TestRpc {
 
 struct Fixture {
     config: DevnetConfig,
-    authority: Keypair,
+    authority: ReleaseSigner,
     buffer_key: Pubkey,
     program: Account,
     data: Account,
@@ -89,7 +87,7 @@ impl Fixture {
             rpc_url: "https://rpc.invalid/private-rpc-credential".into(),
             program: solana_sdk::pubkey!("swigypWHEksbC64pWKwah1WTeh9JXwx8H1rJHLdbQMB"),
         };
-        let authority = Keypair::new();
+        let authority = ReleaseSigner::generate()?;
         let binary = b"\x7fELFdevnet".to_vec();
         let data_address =
             Pubkey::find_program_address(&[config.program.as_ref()], &bpf_loader_upgradeable::id())
@@ -249,7 +247,7 @@ async fn preflight_rejects_invalid_authority_and_funding() -> Result<()> {
         let mut fixture = Fixture::new()?;
         let expected = match scenario {
             "authority" => {
-                fixture.authority = Keypair::new();
+                fixture.authority = ReleaseSigner::generate()?;
                 "Program upgrade authority does not match the expected authority"
             },
             "payer-owner" => {
@@ -422,7 +420,7 @@ async fn deploy_revalidates_cluster_authority_and_buffer_before_submission() -> 
                 "SOLANA_RPC_URL must point to Solana devnet"
             },
             "authority" => {
-                fixture.authority = Keypair::new();
+                fixture.authority = ReleaseSigner::generate()?;
                 "Program upgrade authority does not match the expected authority"
             },
             "buffer-bytes" => {
@@ -874,7 +872,7 @@ async fn expansion_rechecks_authority_funding_and_preflight_before_submission() 
         let mut mocks = Mocks::default();
         let expected = match scenario {
             "authority" => {
-                fixture.authority = Keypair::new();
+                fixture.authority = ReleaseSigner::generate()?;
                 "Program upgrade authority does not match"
             },
             "funding" => {
