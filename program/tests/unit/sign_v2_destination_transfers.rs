@@ -244,7 +244,7 @@ fn extra_account_positions_preserve_general_and_destination_allowances() {
                                 .amount,
                             100,
                         );
-                        consume_general_sol_limit(actions, 20, 0, flags[0]).unwrap();
+                        consume_general_sol_limit(actions, 20, 0, flags[0], None).unwrap();
                         assert_eq!(
                             RoleMut::get_action_mut::<SolLimit>(actions, &[])
                                 .unwrap()
@@ -434,7 +434,7 @@ fn sol_preflight_charges_self_and_external_transfers_independently_of_general_sp
                             .amount,
                         100
                     );
-                    consume_general_sol_limit(actions, 100, 0, flags[0]).unwrap();
+                    consume_general_sol_limit(actions, 100, 0, flags[0], None).unwrap();
                     assert_eq!(
                         RoleMut::get_action_mut::<SolLimit>(actions, &[])
                             .unwrap()
@@ -484,7 +484,7 @@ fn sol_destination_checks_run_even_without_balance_loss() {
                                 assert_eq!(result.unwrap_err(), SwigAuthenticateError::PermissionDeniedSolDestinationLimitExceeded.into());
                             } else {
                                 assert!(result.unwrap()[0]);
-                                consume_general_sol_limit(actions, 0, 0, true).unwrap();
+                                consume_general_sol_limit(actions, 0, 0, true, None).unwrap();
                                 assert_eq!(
                                     RoleMut::get_action_mut::<SolLimit>(actions, &[])
                                         .unwrap()
@@ -552,7 +552,7 @@ fn alice_permission_does_not_authorize_bob_even_with_general_allowance() {
                     )
                     .unwrap();
                     assert!(!flags[0]);
-                    consume_general_sol_limit(actions, 300, 0, flags[0]).unwrap();
+                    consume_general_sol_limit(actions, 300, 0, flags[0], None).unwrap();
                     assert_eq!(
                         RoleMut::get_action_mut::<SolLimit>(actions, &[])
                             .unwrap()
@@ -617,6 +617,7 @@ fn token_destination_limits_check_mint_recipient_and_amount_before_execution() {
                                             if to == 1 { 0 } else { 100 },
                                             0,
                                             true,
+                                            None,
                                         )
                                         .unwrap();
                                     }
@@ -646,7 +647,7 @@ fn token_destination_limits_check_mint_recipient_and_amount_before_execution() {
                                     )
                                     .unwrap()[1]
                                 );
-                                assert!(consume_general_token_limit(actions, &MINT, 100, 0, false)
+                                assert!(consume_general_token_limit(actions, &MINT, 100, 0, false, None)
                                     .is_err());
                             },
                         );
@@ -777,7 +778,7 @@ fn general_allowance_rejects_overspend_even_with_destination_permission() {
         &[(Permission::SolLimit, general.into_bytes().unwrap())],
         |actions| {
             assert_eq!(
-                consume_general_sol_limit(actions, 100, 0, true),
+                consume_general_sol_limit(actions, 100, 0, true, None),
                 Err(SwigAuthenticateError::PermissionDeniedInsufficientBalance.into())
             );
             assert_eq!(
@@ -797,7 +798,7 @@ fn general_allowance_rejects_overspend_even_with_destination_permission() {
         &[(Permission::TokenLimit, general.into_bytes().unwrap())],
         |actions| {
             assert_eq!(
-                consume_general_token_limit(actions, &MINT, 100, 0, true),
+                consume_general_token_limit(actions, &MINT, 100, 0, true, None),
                 Err(SwigAuthenticateError::PermissionDeniedInsufficientBalance.into())
             );
             assert_eq!(

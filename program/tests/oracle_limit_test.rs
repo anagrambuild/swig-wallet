@@ -6,10 +6,11 @@ use litesvm::{
     types::{FailedTransactionMetadata, TransactionMetadata},
     LiteSVM,
 };
-use litesvm_token::spl_token;
+use litesvm_token::{spl_token, CreateAssociatedTokenAccount};
 use solana_ed25519_program::{
     new_ed25519_instruction_with_signature, offsets_to_ed25519_instruction, Ed25519SignatureOffsets,
 };
+use solana_program::program_pack::Pack;
 use solana_sdk::{
     account::Account,
     clock::Clock,
@@ -21,13 +22,17 @@ use solana_sdk::{
     signer::Signer,
     transaction::{TransactionError, VersionedTransaction},
 };
+use spl_token_2022_interface::{instruction as token_instruction, state::Mint, ID as TOKEN_2022};
 use swig::{
     developer_account::{DeveloperTier, DEVELOPER_ACCOUNT_REGISTRY_ID, DEVELOPER_ACCOUNT_SEED},
     error::SwigError,
 };
 use swig_interface::{AuthorityConfig, ClientAction, OracleLimitAccounts, SignV2Instruction};
 use swig_state::{
-    action::{all::All, oracle_limit::OracleLimit, program_all::ProgramAll},
+    action::{
+        all::All, oracle_limit::OracleLimit, program_all::ProgramAll, sol_limit::SolLimit,
+        token_limit::TokenLimit,
+    },
     authority::AuthorityType,
     oracle_quote::{DOMAIN, MAX_AGE_SLOTS, ORACLE_QUOTE_SIGNER},
     swig::{swig_wallet_address_seeds, SwigWithRoles},
@@ -42,8 +47,15 @@ const DEVELOPER_ID: [u8; 32] = [9; 32];
 const VALID_UNTIL: i64 = NOW + 1_000;
 const BUDGET: u64 = 10_000_000;
 const TRANSFER: u64 = LAMPORTS_PER_SOL / 100;
+const TOKEN_TRANSFER: u64 = 1_000_000;
 const SOL_RATE: (u64, u8) = (40_757_576_640_696, 49);
+const TOKEN_RATE: (u64, u8) = (549_645_862_857, 39);
+const ORACLE_SOL_SPEND_CEILING: u64 = 8_885;
 const PRECOMPILE_INVALID_SIGNATURE: u32 = 2;
+
+fn usd(amount: u64, (rate, shift): (u64, u8)) -> u64 {
+    (amount as u128 * rate as u128).div_ceil(1u128 << shift) as u64
+}
 
 fn quote_message(slot: u64, entries: &[(Pubkey, (u64, u8))]) -> Vec<u8> {
     let mut message = DOMAIN.to_vec();
@@ -309,6 +321,13 @@ impl Fixture {
         role.get_action::<OracleLimit>(&[]).unwrap().unwrap().amount
     }
 
+    fn sol_limit_amount(&self, role_id: u32) -> u64 {
+        let account = self.context.svm.get_account(&self.swig).unwrap();
+        let swig = SwigWithRoles::from_bytes(&account.data).unwrap();
+        let role = swig.get_role(role_id).unwrap().unwrap();
+        role.get_action::<SolLimit>(&[]).unwrap().unwrap().amount
+    }
+
     fn snapshot(&self) -> Snapshot {
         let svm = &self.context.svm;
         Snapshot {
@@ -316,6 +335,63 @@ impl Fixture {
             wallet: svm.get_balance(&self.wallet).unwrap(),
             recipient: svm.get_balance(&self.recipient).unwrap(),
         }
+    }
+
+    fn token_accounts(&mut self, token_program: &Pubkey) -> (Pubkey, Pubkey, Pubkey) {
+        let payer = self.context.default_payer.insecure_clone();
+        let mint_keypair = Keypair::new();
+        let mint = mint_keypair.pubkey();
+        let create_mint = solana_system_interface::instruction::create_account(
+            &payer.pubkey(),
+            &mint,
+            self.context
+                .svm
+                .minimum_balance_for_rent_exemption(Mint::LEN),
+            Mint::LEN as u64,
+            token_program,
+        );
+        let initialize_mint =
+            token_instruction::initialize_mint2(token_program, &mint, &payer.pubkey(), None, 9)
+                .unwrap();
+        send(
+            &mut self.context.svm,
+            &payer.pubkey(),
+            &[create_mint, initialize_mint],
+            &[&payer, &mint_keypair],
+        )
+        .unwrap();
+        let source = CreateAssociatedTokenAccount::new(&mut self.context.svm, &payer, &mint)
+            .owner(&self.wallet)
+            .token_program_id(token_program)
+            .send()
+            .unwrap();
+        let destination = CreateAssociatedTokenAccount::new(&mut self.context.svm, &payer, &mint)
+            .owner(&self.recipient)
+            .token_program_id(token_program)
+            .send()
+            .unwrap();
+        let mint_to = token_instruction::mint_to(
+            token_program,
+            &mint,
+            &source,
+            &payer.pubkey(),
+            &[],
+            10 * TOKEN_TRANSFER,
+        )
+        .unwrap();
+        send(
+            &mut self.context.svm,
+            &payer.pubkey(),
+            &[mint_to],
+            &[&payer],
+        )
+        .unwrap();
+        (mint, source, destination)
+    }
+
+    fn token_balance(&self, account: &Pubkey) -> u64 {
+        let data = self.context.svm.get_account(account).unwrap().data;
+        u64::from_le_bytes(data[64..72].try_into().unwrap())
     }
 }
 
@@ -335,6 +411,169 @@ fn sol_fixture() -> (Fixture, Keypair, u32) {
 #[test_log::test]
 fn new_errors_have_their_codes() {
     assert_eq!(SwigError::MissingOracleLimitAccounts as u32, 98);
+}
+
+#[test_log::test]
+fn sol_spend_charges_its_ceiling_value() {
+    let (mut fixture, authority, role_id) = sol_fixture();
+    let before = fixture.snapshot();
+
+    let sign = fixture.ed25519_sign(&authority, role_id, fixture.sol_transfer(TRANSFER));
+    let quote = fixture.sol_quote();
+    let result = fixture.send_ed25519(&authority, &[quote, sign]).unwrap();
+
+    println!(
+        "CU_COMPARE oracle_sol_limit {}",
+        result.compute_units_consumed
+    );
+    assert!(
+        result.compute_units_consumed <= ORACLE_SOL_SPEND_CEILING,
+        "oracle SOL spend consumed {} CU, exceeding {ORACLE_SOL_SPEND_CEILING}",
+        result.compute_units_consumed
+    );
+    assert_eq!(
+        fixture.oracle_amount(role_id),
+        BUDGET - usd(TRANSFER, SOL_RATE)
+    );
+    let after = fixture.snapshot();
+    assert_eq!(after.recipient, before.recipient + TRANSFER);
+    assert_eq!(after.wallet, before.wallet - TRANSFER);
+}
+
+fn token_spend_charges_its_ceiling_value(token_program: Pubkey) {
+    let (mut fixture, authority, role_id) = sol_fixture();
+    let (mint, source, destination) = fixture.token_accounts(&token_program);
+    let transfer = token_instruction::transfer_checked(
+        &token_program,
+        &source,
+        &mint,
+        &destination,
+        &fixture.wallet,
+        &[],
+        TOKEN_TRANSFER,
+        9,
+    )
+    .unwrap();
+
+    let sign = fixture.ed25519_sign(&authority, role_id, transfer);
+    let quote = fixture.quote(START_SLOT, &[(mint, TOKEN_RATE)]);
+    fixture.send_ed25519(&authority, &[quote, sign]).unwrap();
+
+    assert_eq!(
+        fixture.oracle_amount(role_id),
+        BUDGET - usd(TOKEN_TRANSFER, TOKEN_RATE)
+    );
+    assert_eq!(fixture.token_balance(&destination), TOKEN_TRANSFER);
+    assert_eq!(fixture.token_balance(&source), 9 * TOKEN_TRANSFER);
+}
+
+#[test_log::test]
+fn spl_token_spend_charges_its_ceiling_value() {
+    token_spend_charges_its_ceiling_value(spl_token::ID);
+}
+
+#[test_log::test]
+fn token_2022_spend_charges_its_ceiling_value() {
+    token_spend_charges_its_ceiling_value(TOKEN_2022);
+}
+
+#[test_log::test]
+fn sol_and_token_spends_share_one_quote_and_one_budget() {
+    let (mut fixture, authority, role_id) = sol_fixture();
+    let (mint, source, destination) = fixture.token_accounts(&spl_token::ID);
+    let token_transfer = spl_token::instruction::transfer(
+        &spl_token::ID,
+        &source,
+        &destination,
+        &fixture.wallet,
+        &[],
+        TOKEN_TRANSFER,
+    )
+    .unwrap();
+
+    let quote = fixture.quote(
+        START_SLOT,
+        &[(spl_token::native_mint::ID, SOL_RATE), (mint, TOKEN_RATE)],
+    );
+    let sol_sign = fixture.ed25519_sign(&authority, role_id, fixture.sol_transfer(TRANSFER));
+    let token_sign = fixture.ed25519_sign(&authority, role_id, token_transfer);
+    fixture
+        .send_ed25519(&authority, &[quote, sol_sign, token_sign])
+        .unwrap();
+
+    assert_eq!(
+        fixture.oracle_amount(role_id),
+        BUDGET - usd(TRANSFER, SOL_RATE) - usd(TOKEN_TRANSFER, TOKEN_RATE)
+    );
+    assert_eq!(fixture.token_balance(&destination), TOKEN_TRANSFER);
+}
+
+#[test_log::test]
+fn a_spend_equal_to_the_budget_passes_and_one_micro_usd_over_fails() {
+    let mut fixture = Fixture::new();
+    let value = usd(TRANSFER, SOL_RATE);
+    let (exact, exact_role) = fixture.add_ed25519_role(oracle_role(value));
+    let (short, short_role) = fixture.add_ed25519_role(oracle_role(value - 1));
+
+    let sign = fixture.ed25519_sign(&short, short_role, fixture.sol_transfer(TRANSFER));
+    let quote = fixture.sol_quote();
+    let before = fixture.snapshot();
+    assert_error(
+        fixture.send_ed25519(&short, &[quote, sign]),
+        1,
+        SwigAuthenticateError::PermissionDeniedOracleLimitExceeded as u32,
+    );
+    assert_eq!(fixture.snapshot(), before);
+
+    let sign = fixture.ed25519_sign(&exact, exact_role, fixture.sol_transfer(TRANSFER));
+    let quote = fixture.sol_quote();
+    fixture.send_ed25519(&exact, &[quote, sign]).unwrap();
+    assert_eq!(fixture.oracle_amount(exact_role), 0);
+}
+
+#[test_log::test]
+fn sol_limit_and_oracle_limit_are_both_charged_and_both_must_fit() {
+    let mut fixture = Fixture::new();
+    let value = usd(TRANSFER, SOL_RATE);
+    let role = |lamports: u64, micros: u64| {
+        vec![
+            ClientAction::ProgramAll(ProgramAll {}),
+            ClientAction::SolLimit(SolLimit { amount: lamports }),
+            ClientAction::OracleLimit(OracleLimit { amount: micros }),
+        ]
+    };
+    let (both, both_role) = fixture.add_ed25519_role(role(2 * TRANSFER, 2 * value));
+    let (sol_short, sol_short_role) = fixture.add_ed25519_role(role(TRANSFER - 1, 2 * value));
+    let (usd_short, usd_short_role) = fixture.add_ed25519_role(role(2 * TRANSFER, value - 1));
+
+    let sign = fixture.ed25519_sign(&both, both_role, fixture.sol_transfer(TRANSFER));
+    let quote = fixture.sol_quote();
+    fixture.send_ed25519(&both, &[quote, sign]).unwrap();
+    assert_eq!(fixture.oracle_amount(both_role), value);
+    assert_eq!(fixture.sol_limit_amount(both_role), TRANSFER);
+
+    for (authority, role_id, code) in [
+        (
+            &sol_short,
+            sol_short_role,
+            SwigAuthenticateError::PermissionDeniedInsufficientBalance,
+        ),
+        (
+            &usd_short,
+            usd_short_role,
+            SwigAuthenticateError::PermissionDeniedOracleLimitExceeded,
+        ),
+    ] {
+        let sign = fixture.ed25519_sign(authority, role_id, fixture.sol_transfer(TRANSFER));
+        let quote = fixture.sol_quote();
+        let before = fixture.snapshot();
+        assert_error(
+            fixture.send_ed25519(authority, &[quote, sign]),
+            1,
+            code as u32,
+        );
+        assert_eq!(fixture.snapshot(), before);
+    }
 }
 
 #[test_log::test]
@@ -366,18 +605,6 @@ fn unrestricted_role_spends_without_tail_or_quote_and_keeps_its_oracle_limit() {
 
     assert_eq!(fixture.oracle_amount(role_id), 1);
     assert_eq!(fixture.snapshot().recipient, before.recipient + TRANSFER);
-}
-
-#[test_log::test]
-fn oracle_limit_alone_does_not_authorize_a_spend() {
-    let (mut fixture, authority, role_id) = sol_fixture();
-    let sign = fixture.ed25519_sign(&authority, role_id, fixture.sol_transfer(TRANSFER));
-    assert_rejected(
-        &mut fixture,
-        &authority,
-        sign,
-        SwigAuthenticateError::PermissionDeniedMissingPermission as u32,
-    );
 }
 
 fn assert_rejected(fixture: &mut Fixture, authority: &Keypair, sign: Instruction, code: u32) {
@@ -654,6 +881,30 @@ fn quote_signed_by_another_key_is_rejected() {
 }
 
 #[test_log::test]
+fn nearest_ed25519_instruction_before_sign_is_the_quote() {
+    let (mut fixture, authority, role_id) = sol_fixture();
+    let sign = fixture.ed25519_sign(&authority, role_id, fixture.sol_transfer(TRANSFER));
+    let untrusted = quote_instruction(&Keypair::new(), &sol_quote_message(START_SLOT));
+    let quote = fixture.sol_quote();
+    fixture
+        .send_ed25519(&authority, &[untrusted.clone(), quote.clone(), sign])
+        .unwrap();
+    assert_eq!(
+        fixture.oracle_amount(role_id),
+        BUDGET - usd(TRANSFER, SOL_RATE)
+    );
+
+    let sign = fixture.ed25519_sign(&authority, role_id, fixture.sol_transfer(TRANSFER));
+    assert_quote_rejected(
+        &mut fixture,
+        &authority,
+        vec![quote, untrusted, sign],
+        2,
+        SwigAuthenticateError::PermissionDeniedOracleQuoteUntrustedSigner,
+    );
+}
+
+#[test_log::test]
 fn quote_with_two_signatures_is_rejected() {
     let (mut fixture, authority, role_id) = sol_fixture();
     let sign = fixture.ed25519_sign(&authority, role_id, fixture.sol_transfer(TRANSFER));
@@ -710,6 +961,13 @@ fn quote_older_than_its_maximum_age_is_rejected() {
         1,
         SwigAuthenticateError::PermissionDeniedOracleQuoteStale,
     );
+
+    let sign = fixture.ed25519_sign(&authority, role_id, fixture.sol_transfer(TRANSFER));
+    let quote = quote_instruction(
+        &fixture.quote_signer,
+        &sol_quote_message(START_SLOT - MAX_AGE_SLOTS),
+    );
+    fixture.send_ed25519(&authority, &[quote, sign]).unwrap();
 }
 
 #[test_log::test]
@@ -724,6 +982,185 @@ fn quote_from_a_future_slot_is_rejected() {
         1,
         SwigAuthenticateError::PermissionDeniedOracleQuoteStale,
     );
+}
+
+#[test_log::test]
+fn quote_without_the_spent_mint_is_rejected() {
+    let (mut fixture, authority, role_id) = sol_fixture();
+    let sign = fixture.ed25519_sign(&authority, role_id, fixture.sol_transfer(TRANSFER));
+    let quote = fixture.quote(START_SLOT, &[(Pubkey::new_unique(), TOKEN_RATE)]);
+    assert_quote_rejected(
+        &mut fixture,
+        &authority,
+        vec![quote, sign],
+        1,
+        SwigAuthenticateError::PermissionDeniedOracleQuoteMintNotQuoted,
+    );
+}
+
+#[test_log::test]
+fn spend_whose_value_does_not_fit_is_rejected() {
+    let (mut fixture, authority, role_id) = sol_fixture();
+    let sign = fixture.ed25519_sign(&authority, role_id, fixture.sol_transfer(TRANSFER));
+    let quote = fixture.quote(START_SLOT, &[(spl_token::native_mint::ID, (u64::MAX, 1))]);
+    assert_quote_rejected(
+        &mut fixture,
+        &authority,
+        vec![quote, sign],
+        1,
+        SwigAuthenticateError::PermissionDeniedOracleQuoteValueTooLarge,
+    );
+}
+
+#[test_log::test]
+fn developer_account_error_wins_over_an_over_budget_spend() {
+    let mut fixture = Fixture::new();
+    let (authority, role_id) = fixture.add_ed25519_role(oracle_role(1));
+    let signer = fixture.developer_signer.pubkey();
+    fixture.write_developer_account(DeveloperTier::Pro as u8, &signer, NOW);
+
+    let sign = fixture.ed25519_sign(&authority, role_id, fixture.sol_transfer(TRANSFER));
+    let quote = fixture.sol_quote();
+    let before = fixture.snapshot();
+    assert_error(
+        fixture.send_ed25519(&authority, &[quote, sign]),
+        1,
+        SwigError::DeveloperAccountExpired as u32,
+    );
+    assert_eq!(fixture.snapshot(), before);
+}
+
+#[test_log::test]
+fn token_spend_one_micro_usd_over_the_budget_is_rejected() {
+    let mut fixture = Fixture::new();
+    let (authority, role_id) =
+        fixture.add_ed25519_role(oracle_role(usd(TOKEN_TRANSFER, TOKEN_RATE) - 1));
+    let (mint, source, destination) = fixture.token_accounts(&spl_token::ID);
+    let transfer = spl_token::instruction::transfer(
+        &spl_token::ID,
+        &source,
+        &destination,
+        &fixture.wallet,
+        &[],
+        TOKEN_TRANSFER,
+    )
+    .unwrap();
+
+    let sign = fixture.ed25519_sign(&authority, role_id, transfer);
+    let quote = fixture.quote(START_SLOT, &[(mint, TOKEN_RATE)]);
+    let balances = [source, destination].map(|account| fixture.token_balance(&account));
+    assert_quote_rejected(
+        &mut fixture,
+        &authority,
+        vec![quote, sign],
+        1,
+        SwigAuthenticateError::PermissionDeniedOracleLimitExceeded,
+    );
+    assert_eq!(
+        [source, destination].map(|account| fixture.token_balance(&account)),
+        balances
+    );
+}
+
+#[test_log::test]
+fn token_spend_with_only_sol_quoted_is_rejected() {
+    let (mut fixture, authority, role_id) = sol_fixture();
+    let (_, source, destination) = fixture.token_accounts(&spl_token::ID);
+    let transfer = spl_token::instruction::transfer(
+        &spl_token::ID,
+        &source,
+        &destination,
+        &fixture.wallet,
+        &[],
+        TOKEN_TRANSFER,
+    )
+    .unwrap();
+
+    let sign = fixture.ed25519_sign(&authority, role_id, transfer);
+    let quote = fixture.sol_quote();
+    let balances = [source, destination].map(|account| fixture.token_balance(&account));
+    assert_quote_rejected(
+        &mut fixture,
+        &authority,
+        vec![quote, sign],
+        1,
+        SwigAuthenticateError::PermissionDeniedOracleQuoteMintNotQuoted,
+    );
+    assert_eq!(
+        [source, destination].map(|account| fixture.token_balance(&account)),
+        balances
+    );
+}
+
+#[test_log::test]
+fn token_limit_and_oracle_limit_are_both_charged_and_both_must_fit() {
+    let mut fixture = Fixture::new();
+    let (mint, source, destination) = fixture.token_accounts(&spl_token::ID);
+    let value = usd(TOKEN_TRANSFER, TOKEN_RATE);
+    let role = |tokens: u64, micros: u64| {
+        vec![
+            ClientAction::ProgramAll(ProgramAll {}),
+            ClientAction::TokenLimit(TokenLimit {
+                token_mint: mint.to_bytes(),
+                current_amount: tokens,
+            }),
+            ClientAction::OracleLimit(OracleLimit { amount: micros }),
+        ]
+    };
+    let (both, both_role) = fixture.add_ed25519_role(role(2 * TOKEN_TRANSFER, 2 * value));
+    let (token_short, token_short_role) =
+        fixture.add_ed25519_role(role(TOKEN_TRANSFER - 1, 2 * value));
+    let (usd_short, usd_short_role) = fixture.add_ed25519_role(role(2 * TOKEN_TRANSFER, value - 1));
+    let wallet = fixture.wallet;
+    let transfer = || {
+        spl_token::instruction::transfer(
+            &spl_token::ID,
+            &source,
+            &destination,
+            &wallet,
+            &[],
+            TOKEN_TRANSFER,
+        )
+        .unwrap()
+    };
+
+    let sign = fixture.ed25519_sign(&both, both_role, transfer());
+    let quote = fixture.quote(START_SLOT, &[(mint, TOKEN_RATE)]);
+    fixture.send_ed25519(&both, &[quote, sign]).unwrap();
+    assert_eq!(fixture.oracle_amount(both_role), value);
+    let account = fixture.context.svm.get_account(&fixture.swig).unwrap();
+    let swig = SwigWithRoles::from_bytes(&account.data).unwrap();
+    let token_limit = swig
+        .get_role(both_role)
+        .unwrap()
+        .unwrap()
+        .get_action::<TokenLimit>(mint.as_ref())
+        .unwrap()
+        .unwrap()
+        .current_amount;
+    assert_eq!(token_limit, TOKEN_TRANSFER);
+
+    for (authority, role_id, code) in [
+        (
+            &token_short,
+            token_short_role,
+            SwigAuthenticateError::PermissionDeniedInsufficientBalance,
+        ),
+        (
+            &usd_short,
+            usd_short_role,
+            SwigAuthenticateError::PermissionDeniedOracleLimitExceeded,
+        ),
+    ] {
+        let sign = fixture.ed25519_sign(authority, role_id, transfer());
+        let quote = fixture.quote(START_SLOT, &[(mint, TOKEN_RATE)]);
+        let balances = [source, destination].map(|account| fixture.token_balance(&account));
+        assert_quote_rejected(&mut fixture, authority, vec![quote, sign], 1, code);
+        assert_eq!(
+            [source, destination].map(|account| fixture.token_balance(&account)),
+            balances
+        );
+    }
 }
 
 #[test_log::test]

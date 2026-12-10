@@ -374,9 +374,11 @@ pub fn sign_v2(
     let has_program_curated_permission = !has_program_all_permission
         && RoleMut::get_action_mut::<ProgramCurated>(role.actions, &[])?.is_some();
     let mut check_wallet_shape = false;
-    if oracle_limit::has_oracle_limit(role.actions)? {
-        oracle_limit::load_quote(all_accounts, slot)?;
-    }
+    let oracle_quote = if oracle_limit::has_oracle_limit(role.actions)? {
+        Some(oracle_limit::load_quote(all_accounts, slot)?)
+    } else {
+        None
+    };
     // Charge encoded transfer amounts before the config integrity snapshot.
     // Each CPI's actual debit is checked separately against its own transfer.
     let destination_limits = preflight_destination_limits(
@@ -736,6 +738,7 @@ pub fn sign_v2(
                     total_sol_spent,
                     slot,
                     account_has_destination_limit(&destination_limits, index),
+                    oracle_quote,
                 )?;
 
                 continue;
@@ -821,6 +824,7 @@ pub fn sign_v2(
                     total_token_spent,
                     slot,
                     account_has_destination_limit(&destination_limits, index),
+                    oracle_quote,
                 )?;
 
                 continue;
@@ -1143,6 +1147,7 @@ fn consume_general_sol_limit(
     spent: u64,
     slot: u64,
     has_destination_limit: bool,
+    oracle_quote: Option<&[u8]>,
 ) -> ProgramResult {
     let mut general_limit_applied = false;
     if let Some(action) = RoleMut::get_action_mut::<SolLimit>(actions, &[])? {
@@ -1151,6 +1156,10 @@ fn consume_general_sol_limit(
     }
     if let Some(action) = RoleMut::get_action_mut::<SolRecurringLimit>(actions, &[])? {
         action.run(spent, slot)?;
+        general_limit_applied = true;
+    }
+    if let Some(entries) = oracle_quote {
+        oracle_limit::charge(actions, entries, &WSOL_MINT, spent)?;
         general_limit_applied = true;
     }
 
@@ -1168,6 +1177,7 @@ fn consume_general_token_limit(
     spent: u64,
     slot: u64,
     has_destination_limit: bool,
+    oracle_quote: Option<&[u8]>,
 ) -> ProgramResult {
     let mut general_limit_applied = false;
     if let Some(action) = RoleMut::get_action_mut::<TokenLimit>(actions, mint)? {
@@ -1176,6 +1186,10 @@ fn consume_general_token_limit(
     }
     if let Some(action) = RoleMut::get_action_mut::<TokenRecurringLimit>(actions, mint)? {
         action.run(spent, slot)?;
+        general_limit_applied = true;
+    }
+    if let Some(entries) = oracle_quote {
+        oracle_limit::charge(actions, entries, mint, spent)?;
         general_limit_applied = true;
     }
 
