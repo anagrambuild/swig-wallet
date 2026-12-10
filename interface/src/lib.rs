@@ -770,6 +770,51 @@ impl SignV2Instruction {
         Ok(instruction)
     }
 
+    pub fn new_program_exec_with_oracle_limit(
+        swig_account: Pubkey,
+        swig_wallet_address: Pubkey,
+        payer: Pubkey,
+        preceding_instruction: Instruction,
+        inner_instruction: Instruction,
+        role_id: u32,
+        target_ix_index: Option<u8>,
+        transaction_signers: &[Pubkey],
+        oracle_limit: &OracleLimitAccounts,
+    ) -> anyhow::Result<Vec<Instruction>> {
+        let mut instructions = match target_ix_index {
+            Some(target_ix_index) => Self::new_program_exec_with_ix_index(
+                swig_account,
+                swig_wallet_address,
+                payer,
+                preceding_instruction,
+                inner_instruction,
+                role_id,
+                target_ix_index,
+            )?,
+            None => Self::new_program_exec(
+                swig_account,
+                swig_wallet_address,
+                payer,
+                preceding_instruction,
+                inner_instruction,
+                role_id,
+            )?,
+        };
+        let sign_ix = instructions
+            .last_mut()
+            .ok_or_else(|| anyhow::anyhow!("ProgramExec builder returned no instructions"))?;
+        for account in &mut sign_ix.accounts {
+            if transaction_signers
+                .iter()
+                .any(|signer| signer == &account.pubkey)
+            {
+                account.is_signer = true;
+            }
+        }
+        oracle_limit.append(&mut sign_ix.accounts)?;
+        Ok(instructions)
+    }
+
     pub fn new_secp256k1<F>(
         swig_account: Pubkey,
         swig_wallet_address: Pubkey,
