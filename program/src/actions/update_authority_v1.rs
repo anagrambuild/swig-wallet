@@ -14,7 +14,7 @@ use swig_assertions::{check_bytes_match, check_self_owned};
 use swig_state::{
     action::{
         all::All, manage_authority::ManageAuthority,
-        manage_authorization_locks::ManageAuthorizationLocks, Action, ActionLoader,
+        manage_authorization_locks::ManageAuthorizationLocks, Action, ActionLoader, Permission,
     },
     authority::{authority_type_to_length, AuthorityType},
     role::Position,
@@ -32,18 +32,15 @@ use crate::{
     util::{ensure_admin_remains, reject_root_recovery_grants, requested_lock_duration},
 };
 
-/// Calculates the actual number of actions in the provided actions data.
-///
-/// This function iterates through the actions data and counts the number of
-/// valid actions by parsing action headers and their boundaries.
-///
-/// # Arguments
-/// * `actions_data` - Raw bytes containing action data
-///
-/// # Returns
-/// * `Result<u8, ProgramError>` - The number of actions found, or error if
-///   invalid data
-fn calculate_num_actions(actions_data: &[u8]) -> Result<u8, ProgramError> {
+enum ActionValidation {
+    NewGrant,
+    StoredState,
+}
+
+fn validate_and_count_actions(
+    actions_data: &[u8],
+    validation: ActionValidation,
+) -> Result<u8, ProgramError> {
     let mut cursor = 0;
     let mut count = 0u8;
 
@@ -62,7 +59,15 @@ fn calculate_num_actions(actions_data: &[u8]) -> Result<u8, ProgramError> {
         }
 
         let action_data = &actions_data[cursor..cursor + action_len];
-        if !ActionLoader::validate_layout(action_header.permission()?, action_data)? {
+        let permission = action_header.permission()?;
+        // Add validates each incoming grant before combining it with stored actions.
+        let valid = match validation {
+            ActionValidation::NewGrant => ActionLoader::validate_layout(permission, action_data)?,
+            ActionValidation::StoredState => {
+                ActionLoader::validate_stored_layout(permission, action_data)?
+            },
+        };
+        if !valid {
             return Err(ProgramError::InvalidInstructionData);
         }
 
@@ -294,7 +299,10 @@ fn perform_replace_all_operation(
     new_actions: &[u8],
     authority_to_update_id: u32,
     sub_account_counter: u32,
+    validation: ActionValidation,
 ) -> Result<i64, ProgramError> {
+    let num_actions = u16::from(validate_and_count_actions(new_actions, validation)?);
+
     // Validate V2 sub-account actions on the resulting role.
     // ReplaceAll receives the role's full new action list, and AddActions routes
     // through here after concatenating existing + new actions, so both mutation
@@ -345,7 +353,7 @@ fn perform_replace_all_operation(
             // Update the position for the role we're updating
             if position.id() == authority_to_update_id {
                 position.boundary = (position.boundary() as i64 + size_diff) as u32;
-                position.num_actions = calculate_num_actions(new_actions)? as u16;
+                position.num_actions = num_actions;
             }
 
             cursor = position.boundary() as usize;
@@ -357,7 +365,7 @@ fn perform_replace_all_operation(
                 &mut swig_roles[authority_offset..authority_offset + Position::LEN],
             )?
         };
-        position.num_actions = calculate_num_actions(new_actions)? as u16;
+        position.num_actions = num_actions;
     }
 
     let final_roles_len = (current_roles_len as i64 + size_diff) as usize;
@@ -382,13 +390,6 @@ fn perform_replace_all_operation(
 
         if action_cursor + total_action_size > new_actions.len() {
             return Err(SwigStateError::InvalidAuthorityMustHaveAtLeastOneAction.into());
-        }
-
-        let permission = action_header.permission()?;
-        let action_data =
-            &new_actions[action_cursor + Action::LEN..action_cursor + total_action_size];
-        if !ActionLoader::validate_layout(permission, action_data)? {
-            return Err(ProgramError::InvalidInstructionData);
         }
 
         // Copy action header and update boundary
@@ -420,6 +421,9 @@ fn perform_add_actions_operation(
     authority_to_update_id: u32,
     sub_account_counter: u32,
 ) -> Result<i64, ProgramError> {
+    if !new_actions.is_empty() {
+        validate_and_count_actions(new_actions, ActionValidation::NewGrant)?;
+    }
     // Only the appended actions may not duplicate a keyed spend limit; roles
     // created before that rule keep any duplicates they already hold.
     ActionLoader::validate_added_limit_duplicates(
@@ -428,14 +432,20 @@ fn perform_add_actions_operation(
     )?;
 
     // For add operation, we need to append new actions to existing ones
-    let mut combined_actions = Vec::new();
+    let mut combined_action_words: Vec<u64> = Vec::new();
 
     // Copy existing actions
-    combined_actions
-        .extend_from_slice(&swig_roles[actions_offset..actions_offset + current_actions_size]);
+    combined_action_words.extend_from_slice(
+        bytemuck::try_cast_slice(
+            &swig_roles[actions_offset..actions_offset + current_actions_size],
+        )
+        .map_err(|_| ProgramError::InvalidAccountData)?,
+    );
 
     // Add new actions
-    combined_actions.extend_from_slice(new_actions);
+    combined_action_words.extend_from_slice(
+        bytemuck::try_cast_slice(new_actions).map_err(|_| ProgramError::InvalidInstructionData)?,
+    );
 
     // Use replace_all logic with combined actions
     perform_replace_all_operation(
@@ -444,9 +454,10 @@ fn perform_add_actions_operation(
         authority_offset,
         actions_offset,
         current_actions_size,
-        &combined_actions,
+        bytemuck::cast_slice(&combined_action_words),
         authority_to_update_id,
         sub_account_counter,
+        ActionValidation::StoredState,
     )
 }
 
@@ -493,6 +504,13 @@ pub(crate) fn append_actions_to_role(
     role_id: u32,
     new_actions: &[u8],
 ) -> Result<(), ProgramError> {
+    let action_words;
+    let new_actions = if new_actions.as_ptr().cast::<u64>().is_aligned() {
+        new_actions
+    } else {
+        action_words = bytemuck::pod_collect_to_vec::<u8, u64>(new_actions);
+        &bytemuck::cast_slice(&action_words)[..new_actions.len()]
+    };
     let mut account_len: usize;
     let (
         saved_tail,
@@ -598,7 +616,7 @@ fn perform_remove_by_type_operation(
     authority_to_update_id: u32,
     sub_account_counter: u32,
 ) -> Result<i64, ProgramError> {
-    let mut filtered_actions = Vec::new();
+    let mut filtered_action_words: Vec<u64> = Vec::new();
     let mut cursor = 0;
     let current_actions = &swig_roles[actions_offset..actions_offset + current_actions_size];
 
@@ -622,15 +640,17 @@ fn perform_remove_by_type_operation(
         let action_discriminator = permission as u8;
         if !remove_types.contains(&action_discriminator) {
             // Keep this action
-            filtered_actions
-                .extend_from_slice(&current_actions[cursor..cursor + total_action_size]);
+            filtered_action_words.extend_from_slice(
+                bytemuck::try_cast_slice(&current_actions[cursor..cursor + total_action_size])
+                    .map_err(|_| ProgramError::InvalidAccountData)?,
+            );
         }
 
         cursor += total_action_size;
     }
 
     // Ensure we don't remove all actions
-    if filtered_actions.is_empty() {
+    if filtered_action_words.is_empty() {
         return Err(SwigStateError::InvalidAuthorityMustHaveAtLeastOneAction.into());
     }
 
@@ -641,9 +661,10 @@ fn perform_remove_by_type_operation(
         authority_offset,
         actions_offset,
         current_actions_size,
-        &filtered_actions,
+        bytemuck::cast_slice(&filtered_action_words),
         authority_to_update_id,
         sub_account_counter,
+        ActionValidation::StoredState,
     )
 }
 
@@ -658,7 +679,7 @@ fn perform_remove_by_index_operation(
     authority_to_update_id: u32,
     sub_account_counter: u32,
 ) -> Result<i64, ProgramError> {
-    let mut filtered_actions = Vec::new();
+    let mut filtered_action_words: Vec<u64> = Vec::new();
     let mut cursor = 0;
     let mut action_index = 0u16;
     let current_actions = &swig_roles[actions_offset..actions_offset + current_actions_size];
@@ -681,8 +702,10 @@ fn perform_remove_by_index_operation(
         // Check if this action index should be removed
         if !remove_indices.contains(&action_index) {
             // Keep this action
-            filtered_actions
-                .extend_from_slice(&current_actions[cursor..cursor + total_action_size]);
+            filtered_action_words.extend_from_slice(
+                bytemuck::try_cast_slice(&current_actions[cursor..cursor + total_action_size])
+                    .map_err(|_| ProgramError::InvalidAccountData)?,
+            );
         }
 
         cursor += total_action_size;
@@ -690,7 +713,7 @@ fn perform_remove_by_index_operation(
     }
 
     // Ensure we don't remove all actions
-    if filtered_actions.is_empty() {
+    if filtered_action_words.is_empty() {
         return Err(SwigStateError::InvalidAuthorityMustHaveAtLeastOneAction.into());
     }
 
@@ -701,9 +724,10 @@ fn perform_remove_by_index_operation(
         authority_offset,
         actions_offset,
         current_actions_size,
-        &filtered_actions,
+        bytemuck::cast_slice(&filtered_action_words),
         authority_to_update_id,
         sub_account_counter,
+        ActionValidation::StoredState,
     )
 }
 
@@ -742,6 +766,20 @@ pub fn update_authority_v1(
     })?;
 
     let operation = update_authority_v1.get_operation()?;
+    // The new wire format has a one-byte operation tag before its action stream.
+    let raw_actions = match operation {
+        AuthorityUpdateOperation::ReplaceAll | AuthorityUpdateOperation::AddActions => {
+            update_authority_v1.get_actions_data()?
+        },
+        _ => &[],
+    };
+    let action_words;
+    let new_actions = if raw_actions.as_ptr().cast::<u64>().is_aligned() {
+        raw_actions
+    } else {
+        action_words = bytemuck::pod_collect_to_vec::<u8, u64>(raw_actions);
+        &bytemuck::cast_slice(&action_words)[..raw_actions.len()]
+    };
     let mut account_len: usize;
     let (
         saved_tail,
@@ -808,9 +846,7 @@ pub fn update_authority_v1(
                 AuthorityUpdateOperation::ReplaceAll | AuthorityUpdateOperation::AddActions
             )
         {
-            if let Some(requested) =
-                requested_lock_duration(update_authority_v1.get_actions_data()?)?
-            {
+            if let Some(requested) = requested_lock_duration(new_actions)? {
                 let current = acting_role
                     .get_action::<ManageAuthorizationLocks>(&[])?
                     .map(|manage| manage.max_duration_slots);
@@ -885,16 +921,14 @@ pub fn update_authority_v1(
                 AuthorityUpdateOperation::ReplaceAll | AuthorityUpdateOperation::AddActions
             )
         {
-            reject_root_recovery_grants(update_authority_v1.get_actions_data()?)?;
+            reject_root_recovery_grants(new_actions)?;
         }
 
         let prealloc_size_diff = match operation {
             AuthorityUpdateOperation::ReplaceAll => {
-                let new_actions = update_authority_v1.get_actions_data()?;
                 new_actions.len() as i64 - current_actions_size as i64
             },
             AuthorityUpdateOperation::AddActions => {
-                let new_actions = update_authority_v1.get_actions_data()?;
                 new_actions.len() as i64 // Adding to existing, so just the new size
             },
             AuthorityUpdateOperation::RemoveActionsByType => {
@@ -998,7 +1032,6 @@ pub fn update_authority_v1(
     // Now perform the operation with the reallocated account
     let size_diff = match operation {
         AuthorityUpdateOperation::ReplaceAll => {
-            let new_actions = update_authority_v1.get_actions_data()?;
             ActionLoader::validate_destination_limit_duplicates(new_actions)?;
             perform_replace_all_operation(
                 swig_roles,
@@ -1009,21 +1042,19 @@ pub fn update_authority_v1(
                 new_actions,
                 update_authority_v1.args.authority_to_update_id,
                 sub_account_counter,
+                ActionValidation::NewGrant,
             )?
         },
-        AuthorityUpdateOperation::AddActions => {
-            let new_actions = update_authority_v1.get_actions_data()?;
-            perform_add_actions_operation(
-                swig_roles,
-                current_roles_len,
-                authority_offset,
-                actions_offset,
-                current_actions_size,
-                new_actions,
-                update_authority_v1.args.authority_to_update_id,
-                sub_account_counter,
-            )?
-        },
+        AuthorityUpdateOperation::AddActions => perform_add_actions_operation(
+            swig_roles,
+            current_roles_len,
+            authority_offset,
+            actions_offset,
+            current_actions_size,
+            new_actions,
+            update_authority_v1.args.authority_to_update_id,
+            sub_account_counter,
+        )?,
         AuthorityUpdateOperation::RemoveActionsByType => {
             let remove_types = update_authority_v1.get_remove_types()?;
             perform_remove_by_type_operation(
@@ -1204,6 +1235,7 @@ mod tests {
                 &grown_actions,
                 0,
                 0,
+                ActionValidation::NewGrant,
             )?;
             assert_eq!(applied, expected_diff);
         }
@@ -1212,5 +1244,157 @@ mod tests {
         let (_, tail_after) = Swig::split_roles_and_tail(&account_buffer)?;
         assert_eq!(tail_after, expected_tail.as_slice());
         Ok(())
+    }
+
+    #[repr(C, align(8))]
+    struct SubAccountFixture([u8; 512]);
+
+    fn bound_sub_account_role(address: [u8; 32], enabled: bool) -> SubAccountFixture {
+        use swig_state::action::sub_account::SubAccount;
+        let mut data = SubAccountFixture([0; 512]);
+        let mut builder = SwigBuilder::create(&mut data.0, Swig::new([1; 32], 255, 254)).unwrap();
+        let child = SubAccount::new_for_creation();
+        let header = Action::new(
+            SubAccount::TYPE,
+            SubAccount::LEN as u16,
+            (Action::LEN + SubAccount::LEN) as u32,
+        );
+        let actions = [header.into_bytes().unwrap(), child.into_bytes().unwrap()].concat();
+        builder
+            .add_role(AuthorityType::Ed25519, &[2; 32], &actions)
+            .unwrap();
+        let role = Swig::get_mut_role(0, builder.role_buffer).unwrap().unwrap();
+        let child = swig_state::role::RoleMut::get_action_mut::<SubAccount>(role.actions, &[])
+            .unwrap()
+            .unwrap();
+        child.sub_account = address;
+        child.enabled = enabled;
+        child.bump = 254;
+        child.swig_id = [1; 32];
+        data
+    }
+
+    #[test]
+    fn append_preserves_bound_and_closed_sub_account_state() {
+        use swig_state::action::sub_account::{SubAccount, CLOSED_SUB_ACCOUNT};
+        let actions_offset = Position::LEN + ED25519Authority::LEN;
+        let actions_size = Action::LEN + SubAccount::LEN;
+        let roles_len = actions_offset + actions_size;
+        let added = Action::new(All::TYPE, 0, Action::LEN as u32);
+        for (address, enabled) in [
+            ([7; 32], false),
+            ([7; 32], true),
+            (CLOSED_SUB_ACCOUNT, false),
+        ] {
+            let mut data = bound_sub_account_role(address, enabled);
+            let before = data.0;
+            let roles = &mut data.0[Swig::LEN..];
+            let delta = perform_add_actions_operation(
+                roles,
+                roles_len,
+                0,
+                actions_offset,
+                actions_size,
+                added.into_bytes().unwrap(),
+                0,
+                0,
+            )
+            .unwrap();
+            assert_eq!(delta, Action::LEN as i64);
+            assert_eq!(
+                &roles[actions_offset..roles_len],
+                &before[Swig::LEN + actions_offset..Swig::LEN + roles_len]
+            );
+            let role = Swig::get_mut_role(0, roles).unwrap().unwrap();
+            assert_eq!(role.position.num_actions(), 2);
+            assert!(role.get_action::<All>(&[]).unwrap().is_some());
+        }
+    }
+
+    #[test]
+    fn append_rejects_forged_bound_sub_account_before_mutating_roles() {
+        use swig_state::action::sub_account::SubAccount;
+        let mut data = bound_sub_account_role([7; 32], false);
+        let actions_offset = Position::LEN + ED25519Authority::LEN;
+        let actions_size = Action::LEN + SubAccount::LEN;
+        let roles_len = actions_offset + actions_size;
+        let forged = SubAccount::new([99; 32]);
+        let header = Action::new(
+            SubAccount::TYPE,
+            SubAccount::LEN as u16,
+            actions_size as u32,
+        );
+        let added = [header.into_bytes().unwrap(), forged.into_bytes().unwrap()].concat();
+        let before = data.0;
+        let error = perform_add_actions_operation(
+            &mut data.0[Swig::LEN..],
+            roles_len,
+            0,
+            actions_offset,
+            actions_size,
+            &added,
+            0,
+            0,
+        )
+        .unwrap_err();
+        assert_eq!(error, ProgramError::InvalidInstructionData);
+        assert_eq!(data.0, before);
+    }
+
+    #[test]
+    fn replace_all_rejects_instruction_supplied_bound_sub_account() {
+        use swig_state::action::sub_account::SubAccount;
+        let mut data = bound_sub_account_role([7; 32], false);
+        let offset = Position::LEN + ED25519Authority::LEN;
+        let size = Action::LEN + SubAccount::LEN;
+        let before = data.0;
+        let supplied = data.0[Swig::LEN + offset..Swig::LEN + offset + size].to_vec();
+        let error = perform_replace_all_operation(
+            &mut data.0[Swig::LEN..],
+            offset + size,
+            0,
+            offset,
+            size,
+            &supplied,
+            0,
+            0,
+            ActionValidation::NewGrant,
+        )
+        .unwrap_err();
+        assert_eq!(error, ProgramError::InvalidInstructionData);
+        assert_eq!(data.0, before);
+    }
+
+    #[test]
+    fn append_accepts_new_unbound_sub_account_beside_stored_bound_action() {
+        use swig_state::action::sub_account::SubAccount;
+        let mut data = bound_sub_account_role([7; 32], false);
+        let offset = Position::LEN + ED25519Authority::LEN;
+        let size = Action::LEN + SubAccount::LEN;
+        let child = SubAccount::new_for_creation();
+        let header = Action::new(SubAccount::TYPE, SubAccount::LEN as u16, size as u32);
+        let supplied = [header.into_bytes().unwrap(), child.into_bytes().unwrap()].concat();
+        let before = data.0;
+        let delta = perform_add_actions_operation(
+            &mut data.0[Swig::LEN..],
+            offset + size,
+            0,
+            offset,
+            size,
+            &supplied,
+            0,
+            0,
+        )
+        .unwrap();
+        assert_eq!(delta, size as i64);
+        assert_eq!(
+            &data.0[Swig::LEN + offset..Swig::LEN + offset + size],
+            &before[Swig::LEN + offset..Swig::LEN + offset + size]
+        );
+        let role = Swig::get_mut_role(0, &mut data.0[Swig::LEN..])
+            .unwrap()
+            .unwrap();
+        assert!(role.get_action::<SubAccount>(&[]).unwrap().is_some());
+        assert_eq!(role.position.num_actions(), 2);
     }
 }

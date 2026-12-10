@@ -285,13 +285,21 @@ unsafe fn execute(
             .next_account()
             .map_err(|_| SwigError::InvalidAccountsLength)?;
         let account = match acc {
-            MaybeAccount::Account(account) => account,
+            MaybeAccount::Account(account) => {
+                classify_account(index, &account, accounts, account_classification)?;
+                account
+            },
             MaybeAccount::Duplicated(account_index) => {
                 let account_index = validated_duplicate_account_index(account_index, index)?;
-                accounts[account_index].assume_init_ref().clone()
+                let account = accounts[account_index].assume_init_ref().clone();
+                if index == 1 {
+                    classify_account(index, &account, accounts, account_classification)?;
+                } else {
+                    account_classification[index].write(AccountClassification::Duplicate);
+                }
+                account
             },
         };
-        classify_account(index, &account, accounts, account_classification)?;
         accounts[index].write(account);
         index += 1;
     }
@@ -469,7 +477,7 @@ unsafe fn classify_account(
                         .try_into()
                         .map_err(|_| ProgramError::InvalidAccountData)?,
                 ),
-                native_reserve: None,
+                lamports: swig_state::TokenLamports::Untracked,
                 spent: 0,
             });
             Ok(())

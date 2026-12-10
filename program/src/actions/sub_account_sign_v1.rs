@@ -141,6 +141,7 @@ pub fn sub_account_sign_v1(
         return Err(SwigError::InvalidSwigAccountDiscriminator.into());
     }
     let parts = Swig::split_parts_mut(swig_account_data)?;
+    let claimer = swig_state::tail::rent_claimer::read_strict(parts.tail)?.copied();
     let swig = parts.state;
     let swig_roles = parts.roles;
 
@@ -200,14 +201,19 @@ pub fn sub_account_sign_v1(
     let signer = seeds.as_slice();
     for ix in ix_iter {
         if let Ok(instruction) = ix {
-            instruction.execute(
-                all_accounts,
-                ctx.accounts.sub_account.key(),
-                &[signer.into()],
-            )?;
-
-            // Check after each instruction that we haven't dropped below
-            // reserved lamports
+            if let Some(claimer) = &claimer {
+                super::sign_v2::rent_claim::execute_sub_account_with_rent_claim(
+                    &instruction,
+                    &[signer.into()],
+                    all_accounts,
+                    ctx.accounts.swig.key(),
+                    ctx.accounts.sub_account.key(),
+                    claimer,
+                )?;
+            } else {
+                instruction.execute(&[signer.into()])?;
+            }
+            assert_system_account_invariants(ctx.accounts.sub_account)?;
         } else {
             return Err(SwigError::InstructionExecutionError.into());
         }

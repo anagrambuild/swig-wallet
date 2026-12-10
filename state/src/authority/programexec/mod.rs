@@ -293,15 +293,6 @@ pub fn program_exec_authenticate(
 
     // Get the target instruction
     let preceding_ix = unsafe { ixs.deserialize_instruction_unchecked(verify_ix_index) };
-    let num_accounts = u16::from_le_bytes(unsafe {
-        *(preceding_ix.get_instruction_data().as_ptr() as *const [u8; 2])
-    });
-    if num_accounts < 2 {
-        return Err(
-            SwigAuthenticateError::PermissionDeniedProgramExecInvalidInstructionData.into(),
-        );
-    }
-
     // Verify the instruction is calling the expected program
     if !sol_assert_bytes_eq(preceding_ix.get_program_id(), expected_program_id, 32) {
         return Err(SwigAuthenticateError::PermissionDeniedProgramExecInvalidProgram.into());
@@ -327,8 +318,12 @@ pub fn program_exec_authenticate(
 
     // Verify the first two accounts of the preceding instruction are config and
     // wallet Get account meta at index 0 (should be config)
-    let account_0 = unsafe { preceding_ix.get_account_meta_at_unchecked(0) };
-    let account_1 = unsafe { preceding_ix.get_account_meta_at_unchecked(1) };
+    let account_0 = preceding_ix
+        .get_account_meta_at(0)
+        .map_err(|_| SwigAuthenticateError::PermissionDeniedProgramExecInvalidInstructionData)?;
+    let account_1 = preceding_ix
+        .get_account_meta_at(1)
+        .map_err(|_| SwigAuthenticateError::PermissionDeniedProgramExecInvalidInstructionData)?;
 
     // Verify the accounts match the config and wallet keys
     if !sol_assert_bytes_eq(account_0.key.as_ref(), config_account.key(), 32) {

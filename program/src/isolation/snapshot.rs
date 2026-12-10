@@ -68,13 +68,13 @@ pub(super) struct FrozenSnapshot {
 
 /// Initialize only captured entries. Zeroing unused capacity is costly on SBF.
 /// `push` is the only writer; `as_slice` exposes exactly the initialized prefix.
-pub(super) struct Snapshots<T: Copy, const N: usize> {
+pub(crate) struct Snapshots<T: Copy, const N: usize> {
     entries: [MaybeUninit<T>; N],
     len: usize,
 }
 
 impl<T: Copy, const N: usize> Snapshots<T, N> {
-    const fn new() -> Self {
+    pub(crate) const fn new() -> Self {
         Self {
             entries: [const { MaybeUninit::uninit() }; N],
             len: 0,
@@ -82,7 +82,7 @@ impl<T: Copy, const N: usize> Snapshots<T, N> {
     }
 
     #[inline(always)]
-    fn push(&mut self, entry: T) -> ProgramResult {
+    pub(crate) fn push(&mut self, entry: T) -> ProgramResult {
         if self.len == N {
             return Err(SwigError::InvalidAccountsLength.into());
         }
@@ -96,6 +96,12 @@ impl<T: Copy, const N: usize> Snapshots<T, N> {
         // SAFETY: only push advances len, after writing the entry. The backing
         // array has T's alignment and remains borrowed for the slice lifetime.
         unsafe { core::slice::from_raw_parts(self.entries.as_ptr().cast::<T>(), self.len) }
+    }
+
+    #[inline(always)]
+    pub(crate) fn as_mut_slice(&mut self) -> &mut [T] {
+        // SAFETY: `push` initialized every entry in the exposed prefix.
+        unsafe { core::slice::from_raw_parts_mut(self.entries.as_mut_ptr().cast::<T>(), self.len) }
     }
 }
 

@@ -54,7 +54,9 @@ impl TokenRecurringDestinationLimit {
     pub fn run(&mut self, token_diff: u64, current_slot: u64) -> Result<(), ProgramError> {
         // Reset the limit if the time window has expired and the operation would fit in
         // a fresh window
-        if current_slot - self.last_reset > self.window && token_diff <= self.recurring_amount {
+        if current_slot.saturating_sub(self.last_reset) > self.window
+            && token_diff <= self.recurring_amount
+        {
             self.current_amount = self.recurring_amount;
             self.last_reset = current_slot;
         }
@@ -173,4 +175,9 @@ impl<'a> Actionable<'a> for TokenRecurringDestinationLimit {
 
         Ok(true)
     }
+}
+
+#[cfg(test)]
+mod slot_regression {
+    include!("../../tests/unit/token_destination_clock.rs");
 }

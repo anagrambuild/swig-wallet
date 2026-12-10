@@ -4,6 +4,9 @@
 /// permission types and transaction limits.
 use core::mem::MaybeUninit;
 
+pub(super) mod rent_claim;
+use rent_claim::RentClaim;
+
 use no_padding::NoPadding;
 use pinocchio::{
     account_info::AccountInfo, program_error::ProgramError, pubkey::Pubkey, sysvars::Sysvar,
@@ -38,7 +41,7 @@ use swig_state::{
     swig::{
         swig_account_signer, swig_wallet_address_seeds_with_bump, swig_wallet_address_signer, Swig,
     },
-    Discriminator, IntoBytes, SwigAuthenticateError, Transmutable, TransmutableMut,
+    Discriminator, IntoBytes, SwigAuthenticateError, TokenLamports, Transmutable, TransmutableMut,
 };
 
 use crate::{
@@ -129,7 +132,6 @@ const SYSTEM_INITIALIZE_NONCE_DISCRIMINATOR: u32 = 6;
 const SYSTEM_ALLOCATE_DISCRIMINATOR: u32 = 8;
 const SYSTEM_ALLOCATE_WITH_SEED_DISCRIMINATOR: u32 = 9;
 const SYSTEM_ASSIGN_WITH_SEED_DISCRIMINATOR: u32 = 10;
-const SYSTEM_TRANSFER_WITH_SEED_DISCRIMINATOR: u32 = 11;
 const SYSTEM_UPGRADE_NONCE_DISCRIMINATOR: u32 = 12;
 const SYSTEM_TRANSFER_DATA_LEN: usize = 12;
 const WALLET_ADDRESS_DATA_LEN: usize = 0;
@@ -245,6 +247,39 @@ pub fn sign_v2(
     account_classifiers: &mut [AccountClassification],
     account_snapshots: &mut [MaybeUninit<[u8; 32]>; MAX_ACCOUNT_SNAPSHOTS],
 ) -> ProgramResult {
+    let wallet_address = ctx.accounts.swig_wallet_address;
+    // Hold the rent receipts outside the execution frame, which already holds
+    // the signer isolation snapshots. Neither array is allocated on the heap.
+    let mut claim = RentClaim::new();
+    execute_sign_v2(
+        ctx,
+        all_accounts,
+        data,
+        account_classifiers,
+        (account_snapshots, &mut claim),
+    )?;
+    let wallet_rent_minimum = minimum_balance(
+        &pinocchio::sysvars::rent::Rent::get()?,
+        WALLET_ADDRESS_DATA_LEN,
+    );
+    if wallet_address.lamports() < wallet_rent_minimum {
+        return Err(SwigAuthenticateError::PermissionDeniedInsufficientBalance.into());
+    }
+    claim.verify(all_accounts)
+}
+
+#[inline(never)]
+fn execute_sign_v2(
+    ctx: Context<SignV2Accounts>,
+    all_accounts: &[AccountInfo],
+    data: &[u8],
+    account_classifiers: &mut [AccountClassification],
+    scratch: (
+        &mut [MaybeUninit<[u8; 32]>; MAX_ACCOUNT_SNAPSHOTS],
+        &mut RentClaim,
+    ),
+) -> ProgramResult {
+    let (account_snapshots, claim) = scratch;
     if !matches!(
         account_classifiers[0],
         AccountClassification::ThisSwigV2 { .. }
@@ -261,7 +296,8 @@ pub fn sign_v2(
 
     let sign_v2 = SignV2::from_instruction_bytes(data)?;
     let swig_account_data = unsafe { ctx.accounts.swig.borrow_mut_data_unchecked() };
-    if unsafe { *swig_account_data.get_unchecked(0) } != Discriminator::SwigConfigAccount as u8 {
+    crate::require_swig_v2(swig_account_data)?;
+    if swig_account_data[0] != Discriminator::SwigConfigAccount as u8 {
         return Err(SwigError::InvalidSwigAccountDiscriminator.into());
     }
     let parts = Swig::split_parts_mut(swig_account_data)?;
@@ -310,6 +346,7 @@ pub fn sign_v2(
     let lock_guard = if swig_tail.is_empty() {
         None
     } else {
+        claim.snapshot(all_accounts, swig_tail)?;
         LockGuard::snapshot(
             swig_tail,
             ctx.accounts.swig,
@@ -337,20 +374,14 @@ pub fn sign_v2(
         }
         for ix in ix_iter {
             let instruction = ix.map_err(|_| SwigError::InstructionExecutionError)?;
-            let check_shape = wallet_shape_can_change(&instruction);
-            if check_shape {
-                reject_wallet_address_shape_mutation(
-                    &instruction,
-                    ctx.accounts.swig_wallet_address.key(),
-                )?;
-            }
-            instruction.execute(
-                all_accounts,
+            reject_wallet_address_shape_mutation(
+                &instruction,
                 ctx.accounts.swig_wallet_address.key(),
-                &[signer.into()],
             )?;
-            if check_shape {
-                assert_system_account_invariants(ctx.accounts.swig_wallet_address)?;
+            instruction.execute(&[signer.into()])?;
+            assert_system_account_invariants(ctx.accounts.swig_wallet_address)?;
+            if claim.needs_scan() {
+                claim.after_cpi(all_accounts)?;
             }
         }
 
@@ -372,7 +403,6 @@ pub fn sign_v2(
         RoleMut::get_action_mut::<ProgramAll>(role.actions, &[])?.is_some();
     let has_program_curated_permission = !has_program_all_permission
         && RoleMut::get_action_mut::<ProgramCurated>(role.actions, &[])?.is_some();
-    let mut check_wallet_shape = false;
     // Charge encoded transfer amounts before the config integrity snapshot.
     // Each CPI's actual debit is checked separately against its own transfer.
     let destination_limits = preflight_destination_limits(
@@ -417,14 +447,12 @@ pub fn sign_v2(
                 None
             },
             AccountClassification::SwigTokenAccount {
-                balance,
-                native_reserve,
-                ..
+                balance, lamports, ..
             } => {
                 let data = unsafe { account.borrow_data_unchecked() };
                 // Choose the policy once, from pre-CPI identity. Wrapped-native
                 // accounts of either token program get wrapped-SOL accounting;
-                // non-native mints keep their existing amount-only policy.
+                // non-native Token-2022 accounts track SOL and token units separately.
                 let native_mint = if account.owner() == &SPL_TOKEN_ID {
                     Some(WSOL_MINT)
                 } else if account.owner() == &SPL_TOKEN_2022_ID {
@@ -444,9 +472,16 @@ pub fn sign_v2(
                         );
                     }
                     *balance = wsol_accounted_balance(*balance, reserve, account.lamports())?;
-                    *native_reserve = Some(reserve);
+                    *lamports = TokenLamports::Wrapped { reserve };
                     WSOL_EXCLUDE_RANGES
                 } else {
+                    if account.is_owned_by(&SPL_TOKEN_2022_ID) {
+                        *lamports = TokenLamports::NonNative2022 {
+                            balance: account.lamports(),
+                            data_len: u32::try_from(data.len())
+                                .map_err(|_| ProgramError::InvalidAccountData)?,
+                        };
+                    }
                     TOKEN_EXCLUDE_RANGES
                 };
                 let fee_offset = transfer_fee_amount_offset(data, account.owner())?;
@@ -475,10 +510,14 @@ pub fn sign_v2(
                 {
                     let start = program_scope.balance_field_start as usize;
                     let end = program_scope.balance_field_end as usize;
-                    if start < end && end <= data.len() {
+                    if (start == 0 && end == 0) || (start < end && end <= data.len()) {
                         // Both snapshots and enforcement use this authenticated role.
                         *account_classifier = AccountClassification::ProgramScope {
-                            balance: program_scope.read_account_balance(data)?,
+                            balance: if start == 0 && end == 0 {
+                                u128::from(account.lamports())
+                            } else {
+                                program_scope.read_account_balance(data)?
+                            },
                             spent: 0,
                         };
                         let exclude_ranges = [start..end];
@@ -522,20 +561,17 @@ pub fn sign_v2(
                 }
             }
 
-            if wallet_shape_can_change(&instruction) {
-                check_wallet_shape = true;
-                reject_wallet_address_shape_mutation(
-                    &instruction,
-                    ctx.accounts.swig_wallet_address.key(),
-                )?;
-            }
+            reject_wallet_address_shape_mutation(
+                &instruction,
+                ctx.accounts.swig_wallet_address.key(),
+            )?;
 
             let swig_wallet_address_balance_before = ctx.accounts.swig_wallet_address.lamports();
-            instruction.execute(
-                all_accounts,
-                ctx.accounts.swig_wallet_address.key(),
-                &[signer.into()],
-            )?;
+            instruction.execute(&[signer.into()])?;
+            assert_system_account_invariants(ctx.accounts.swig_wallet_address)?;
+            if claim.needs_scan() {
+                claim.after_cpi(all_accounts)?;
+            }
 
             let swig_wallet_address_balance_after = ctx.accounts.swig_wallet_address.lamports();
             if swig_wallet_address_balance_after < swig_wallet_address_balance_before {
@@ -548,7 +584,9 @@ pub fn sign_v2(
                         amount_spent,
                     )?;
                 }
-                total_sol_spent = total_sol_spent.saturating_add(amount_spent);
+                total_sol_spent = total_sol_spent
+                    .checked_add(amount_spent)
+                    .ok_or(ProgramError::ArithmeticOverflow)?;
             }
 
             // After execution, scan writable accounts once and update spent in-place
@@ -562,11 +600,40 @@ pub fn sign_v2(
                 match classifier {
                     AccountClassification::SwigTokenAccount {
                         balance,
-                        native_reserve,
+                        lamports,
                         spent,
                         ..
                     } => {
                         let data = unsafe { account.borrow_data_unchecked() };
+
+                        if let TokenLamports::NonNative2022 { balance, data_len } = lamports {
+                            let after = account.lamports();
+                            let refund = if after == 0 && *balance != 0 {
+                                minimum_balance(
+                                    &pinocchio::sysvars::rent::Rent::get()?,
+                                    *data_len as usize,
+                                )
+                            } else {
+                                0
+                            };
+                            let debit = token_2022_sol_debit(*balance, after, refund);
+                            *balance = after;
+                            *data_len = u32::try_from(data.len())
+                                .map_err(|_| ProgramError::InvalidAccountData)?;
+                            if debit != 0 && !all_accounts[..account_index].contains(account) {
+                                // The generic CPI path cannot attribute this SOL to a verified
+                                // recipient. Use the dedicated close for destination-bound roles.
+                                if account_has_destination_limit(&destination_limits, 0) {
+                                    return Err(
+                                        SwigAuthenticateError::PermissionDeniedMissingPermission
+                                            .into(),
+                                    );
+                                }
+                                total_sol_spent = total_sol_spent
+                                    .checked_add(debit)
+                                    .ok_or(ProgramError::ArithmeticOverflow)?;
+                            }
+                        }
 
                         // Closure consumes the remaining tracked balance, even
                         // when one outer CPI hides the intermediate transfer.
@@ -592,7 +659,10 @@ pub fn sign_v2(
                                 .unwrap_or([0; 8])
                         });
 
-                        if let Some(previous_reserve) = native_reserve {
+                        if let TokenLamports::Wrapped {
+                            reserve: previous_reserve,
+                        } = lamports
+                        {
                             let reserve = read_native_reserve(account.owner(), data)?;
                             if reserve != *previous_reserve {
                                 let required = minimum_balance(
@@ -659,7 +729,9 @@ pub fn sign_v2(
                         // Take the larger of the two rather than the sum: a
                         // withdrawal from a delegated account reduces both, and
                         // summing would double-count it against the limit.
-                        *spent = spent.saturating_add(lamports_spent.max(stake_spent));
+                        *spent = spent
+                            .checked_add(lamports_spent.max(stake_spent))
+                            .ok_or(ProgramError::ArithmeticOverflow)?;
                     },
                     AccountClassification::ProgramScope { balance, spent } => {
                         let account_key = account.key();
@@ -674,10 +746,18 @@ pub fn sign_v2(
                         };
 
                         let data = unsafe { account.borrow_data_unchecked() };
-                        let current = program_scope.read_account_balance(data)?;
+                        let current = if program_scope.balance_field_start == 0
+                            && program_scope.balance_field_end == 0
+                        {
+                            u128::from(account.lamports())
+                        } else {
+                            program_scope.read_account_balance(data)?
+                        };
 
                         if current < *balance {
-                            *spent = spent.saturating_add(*balance - current);
+                            *spent = spent
+                                .checked_add(*balance - current)
+                                .ok_or(ProgramError::ArithmeticOverflow)?;
                         }
 
                         *balance = current;
@@ -697,11 +777,10 @@ pub fn sign_v2(
             AccountClassification::ThisSwigV2 { .. } => {
                 // SOL spend enforcement for the Swig config account:
                 // 1. Verify writable Swig account data/owner did not change unexpectedly.
-                // 2. Verify the Swig wallet PDA remains rent-exempt after CPIs.
-                // 3. If SOL was spent, charge a general SOL limit when present.
-                // 4. Destination amounts were charged before CPI execution, and each
+                // 2. If SOL was spent, charge a general SOL limit when present.
+                // 3. Destination amounts were charged before CPI execution, and each
                 //    actual debit was checked against its own recognized transfer.
-                // 5. If SOL was spent but neither a general nor destination limit applies,
+                // 4. If SOL was spent but neither a general nor destination limit applies,
                 //    reject the instruction.
                 let account_info = unsafe { all_accounts.get_unchecked(index) };
 
@@ -712,15 +791,6 @@ pub fn sign_v2(
                     if *snapshot_hash != current_hash {
                         return Err(SwigError::AccountDataModifiedUnexpectedly.into());
                     }
-                }
-
-                let swig_wallet_balance = ctx.accounts.swig_wallet_address.lamports();
-                let swig_wallet_rent_exempt_minimum = minimum_balance(
-                    &pinocchio::sysvars::rent::Rent::get()?,
-                    WALLET_ADDRESS_DATA_LEN,
-                );
-                if swig_wallet_balance < swig_wallet_rent_exempt_minimum {
-                    return Err(SwigAuthenticateError::PermissionDeniedInsufficientBalance.into());
                 }
 
                 if total_sol_spent == 0 {
@@ -738,7 +808,7 @@ pub fn sign_v2(
             },
             AccountClassification::SwigTokenAccount {
                 spent,
-                native_reserve,
+                lamports,
                 mint: original_mint,
                 ..
             } => {
@@ -767,7 +837,7 @@ pub fn sign_v2(
                     }
 
                     if account_info.is_writable() {
-                        let exclude_ranges = if native_reserve.is_some() {
+                        let exclude_ranges = if matches!(lamports, TokenLamports::Wrapped { .. }) {
                             WSOL_EXCLUDE_RANGES
                         } else {
                             TOKEN_EXCLUDE_RANGES
@@ -824,8 +894,20 @@ pub fn sign_v2(
             AccountClassification::SwigStakeAccount { spent, .. } => {
                 let account_info = unsafe { all_accounts.get_unchecked(index) };
 
+                if account_info.is_writable() && account_info.lamports() == 0 {
+                    let data = unsafe { account_info.borrow_data_unchecked() };
+                    let closed = (account_info.is_owned_by(&crate::STAKING_ID)
+                        && (data.is_empty() || data.get(..4) == Some(&[0; 4])))
+                        || (account_info.is_owned_by(&crate::SYSTEM_PROGRAM_ID) && data.is_empty());
+                    if closed && RoleMut::get_action_mut::<StakeAll>(actions, &[])?.is_some() {
+                        continue;
+                    }
+                }
                 if account_info.is_writable() {
                     let data = unsafe { &account_info.borrow_data_unchecked() };
+                    if data.len() < STAKE_DELEGATION_EXCLUDE_RANGE.end {
+                        return Err(SwigError::AccountDataModifiedUnexpectedly.into());
+                    }
                     let exclude_ranges =
                         [STAKE_STATE_EXCLUDE_RANGE, STAKE_DELEGATION_EXCLUDE_RANGE];
                     let current_hash = hash_except(&data, account_info.owner(), &exclude_ranges);
@@ -872,7 +954,9 @@ pub fn sign_v2(
                 let balance_field_start = program_scope.balance_field_start as usize;
                 let balance_field_end = program_scope.balance_field_end as usize;
 
-                if balance_field_start >= balance_field_end || balance_field_end > data.len() {
+                if (balance_field_end != 0 || balance_field_start != 0)
+                    && (balance_field_start >= balance_field_end || balance_field_end > data.len())
+                {
                     return Err(SwigError::InvalidProgramScopeBalanceFields.into());
                 }
 
@@ -895,10 +979,6 @@ pub fn sign_v2(
             },
             _ => {},
         }
-    }
-
-    if check_wallet_shape {
-        assert_system_account_invariants(ctx.accounts.swig_wallet_address)?;
     }
 
     isolation.validate()?;
@@ -989,23 +1069,6 @@ fn record_token_debit(balance: &mut u64, spent: &mut u64, current: u64) -> Progr
     Ok(())
 }
 
-fn wallet_shape_can_change(instruction: &swig_compact_instructions::InstructionHolder) -> bool {
-    if *instruction.program_id == SYSTEM_PROGRAM_ID {
-        if instruction.data.len() < 4 {
-            return true;
-        }
-        let discriminator = u32::from_le_bytes([
-            instruction.data[0],
-            instruction.data[1],
-            instruction.data[2],
-            instruction.data[3],
-        ]);
-        return discriminator != SYSTEM_TRANSFER_DISCRIMINATOR
-            && discriminator != SYSTEM_TRANSFER_WITH_SEED_DISCRIMINATOR;
-    }
-    *instruction.program_id != SPL_TOKEN_ID && *instruction.program_id != SPL_TOKEN_2022_ID
-}
-
 fn reject_wallet_address_shape_mutation(
     instruction: &swig_compact_instructions::InstructionHolder,
     wallet: &Pubkey,
@@ -1049,7 +1112,7 @@ fn reject_wallet_address_shape_mutation(
 ///
 /// # Returns
 /// * `Result<bool, ProgramError>` - True if any SOL destination limits exist
-fn has_sol_destination_limits(actions_data: &[u8]) -> Result<bool, ProgramError> {
+pub(super) fn has_sol_destination_limits(actions_data: &[u8]) -> Result<bool, ProgramError> {
     let mut cursor = 0;
     while cursor < actions_data.len() {
         if cursor + Action::LEN > actions_data.len() {
@@ -1134,7 +1197,40 @@ fn charge_general_stake_recurring_limit(
     }
 }
 
-fn consume_general_sol_limit(
+/// Only closing an account releases its refundable rent. While it is open,
+/// every observed lamport decrease is independent of its token balance.
+pub(super) fn token_2022_sol_debit(before: u64, after: u64, rent: u64) -> u64 {
+    if after == 0 {
+        before.saturating_sub(rent)
+    } else {
+        before.saturating_sub(after)
+    }
+}
+
+pub(super) fn consume_sol_destination_limit(
+    actions: &mut [u8],
+    destination: &Pubkey,
+    amount: u64,
+    slot: u64,
+) -> ProgramResult {
+    let mut matched = false;
+    if let Some(limit) =
+        RoleMut::get_action_mut::<SolRecurringDestinationLimit>(actions, destination)?
+    {
+        limit.run(amount, slot)?;
+        matched = true;
+    }
+    if let Some(limit) = RoleMut::get_action_mut::<SolDestinationLimit>(actions, destination)? {
+        limit.run(amount)?;
+        matched = true;
+    }
+    if !matched {
+        return Err(SwigAuthenticateError::PermissionDeniedMissingPermission.into());
+    }
+    Ok(())
+}
+
+pub(super) fn consume_general_sol_limit(
     actions: &mut [u8],
     spent: u64,
     slot: u64,
@@ -1226,31 +1322,7 @@ fn preflight_destination_limits(
                         all_accounts,
                         signer,
                         |destination_pubkey, amount| {
-                            let dest_pubkey = destination_pubkey.as_ref();
-                            let mut matched = false;
-
-                            if let Some(action) = RoleMut::get_action_mut::<
-                                SolRecurringDestinationLimit,
-                            >(
-                                actions, dest_pubkey
-                            )? {
-                                action.run(amount, slot)?;
-                                matched = true;
-                            }
-
-                            if let Some(action) = RoleMut::get_action_mut::<SolDestinationLimit>(
-                                actions,
-                                dest_pubkey,
-                            )? {
-                                action.run(amount)?;
-                                matched = true;
-                            }
-
-                            if matched {
-                                Ok(())
-                            } else {
-                                Err(SwigAuthenticateError::PermissionDeniedMissingPermission.into())
-                            }
+                            consume_sol_destination_limit(actions, destination_pubkey, amount, slot)
                         },
                     )?;
                 }
@@ -1446,44 +1518,42 @@ where
     while let Some(instruction) = instruction_iter.next_inspection() {
         let instruction = instruction?;
 
-        let is_token_program = *instruction.program_id == crate::SPL_TOKEN_ID
-            || *instruction.program_id == crate::SPL_TOKEN_2022_ID;
-
-        if !is_token_program || instruction.data.is_empty() {
+        let Some((destination_index, amount)) =
+            token_transfer_amount(instruction.program_id, instruction.data)
+        else {
             continue;
-        }
-
-        let (min_data_len, destination_index) = match instruction.data[0] {
-            TOKEN_TRANSFER_DISCRIMINATOR => (TOKEN_TRANSFER_DATA_LEN, 1),
-            TOKEN_TRANSFER_CHECKED_DISCRIMINATOR => (TOKEN_TRANSFER_CHECKED_DATA_LEN, 2),
-            _ => continue,
         };
-
-        if instruction.data.len() < min_data_len || instruction.indexes.len() <= destination_index {
+        if instruction.indexes.len() <= destination_index
+            || all_accounts[instruction.indexes[0] as usize].key() != source_account_bytes
+        {
             continue;
         }
-
-        if all_accounts[instruction.indexes[0] as usize].key() != source_account_bytes {
-            continue;
-        }
-
         let destination_pubkey =
             all_accounts[instruction.indexes[destination_index] as usize].key();
-        let amount = u64::from_le_bytes([
-            instruction.data[1],
-            instruction.data[2],
-            instruction.data[3],
-            instruction.data[4],
-            instruction.data[5],
-            instruction.data[6],
-            instruction.data[7],
-            instruction.data[8],
-        ]);
-
         callback(destination_pubkey, amount)?;
     }
 
     Ok(())
+}
+
+/// Returns the destination meta index and gross source debit.
+fn token_transfer_amount(program_id: &Pubkey, data: &[u8]) -> Option<(usize, u64)> {
+    if program_id != &SPL_TOKEN_ID && program_id != &SPL_TOKEN_2022_ID {
+        return None;
+    }
+    let (destination, offset) = match data {
+        [TOKEN_TRANSFER_DISCRIMINATOR, ..] if data.len() >= TOKEN_TRANSFER_DATA_LEN => (1, 1),
+        [TOKEN_TRANSFER_CHECKED_DISCRIMINATOR, ..]
+            if data.len() >= TOKEN_TRANSFER_CHECKED_DATA_LEN =>
+        {
+            (2, 1)
+        },
+        // TransferFeeExtension / TransferCheckedWithFee: amount, decimals, fee.
+        [26, 1, ..] if program_id == &SPL_TOKEN_2022_ID && data.len() >= 19 => (2, 2),
+        _ => return None,
+    };
+    let amount = u64::from_le_bytes(data.get(offset..offset + 8)?.try_into().ok()?);
+    Some((destination, amount))
 }
 
 #[inline(always)]
@@ -1491,21 +1561,11 @@ fn token_transfer<'a>(
     instruction: &'a InstructionHolder,
     source: &Pubkey,
 ) -> Option<(&'a Pubkey, u64)> {
-    if *instruction.program_id != SPL_TOKEN_ID && *instruction.program_id != SPL_TOKEN_2022_ID {
+    let (destination_index, amount) =
+        token_transfer_amount(instruction.program_id, instruction.data)?;
+    if instruction.accounts.len() <= destination_index || instruction.accounts[0].pubkey != source {
         return None;
     }
-    let (min_data_len, destination_index) = match *instruction.data.first()? {
-        TOKEN_TRANSFER_DISCRIMINATOR => (TOKEN_TRANSFER_DATA_LEN, 1),
-        TOKEN_TRANSFER_CHECKED_DISCRIMINATOR => (TOKEN_TRANSFER_CHECKED_DATA_LEN, 2),
-        _ => return None,
-    };
-    if instruction.data.len() < min_data_len
-        || instruction.accounts.len() <= destination_index
-        || instruction.accounts[0].pubkey != source
-    {
-        return None;
-    }
-    let amount = u64::from_le_bytes(instruction.data[1..9].try_into().ok()?);
     Some((instruction.accounts[destination_index].pubkey, amount))
 }
 
@@ -1587,4 +1647,9 @@ mod wsol_rent_tests {
         assert!(wsol_accounted_balance(10, 20, 29).is_err());
         assert!(wsol_accounted_balance(u64::MAX, 1, u64::MAX).is_err());
     }
+}
+
+#[cfg(test)]
+mod token_2022_sol_tests {
+    include!("../../tests/unit/sign_v2_token_2022_surplus.rs");
 }

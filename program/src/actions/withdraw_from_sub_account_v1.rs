@@ -118,6 +118,7 @@ pub fn withdraw_from_sub_account_v1(
         return Err(SwigError::InvalidSwigAccountDiscriminator.into());
     }
     let parts = Swig::split_parts_mut(swig_account_data)?;
+    let reserve_rent = swig_state::tail::rent_claimer::read_strict(parts.tail)?.is_some();
     let swig = parts.state;
     let swig_roles = parts.roles;
 
@@ -195,7 +196,7 @@ pub fn withdraw_from_sub_account_v1(
     }
 
     let action_accounts_index = 4;
-    let action_accounts_len = 7;
+    let fixed_accounts_len = action_accounts_index + 2;
     let amount = withdraw.args.amount;
 
     // For signing, we need the correct role_id and bump
@@ -234,13 +235,16 @@ pub fn withdraw_from_sub_account_v1(
         }
     };
 
-    if all_accounts.len() >= action_accounts_len {
+    if all_accounts.len() > fixed_accounts_len {
+        if all_accounts.len() < fixed_accounts_len + 3 {
+            return Err(SwigError::InvalidAccountsLength.into());
+        }
         let token_account = &all_accounts[action_accounts_index + 2];
-        let token_account_data = unsafe { token_account.borrow_data_unchecked() };
-        // we dont need to check the owner of the token account because the token
-        // program will check it in transfer
 
         let swig_token_account = &all_accounts[action_accounts_index + 3];
+        if token_account.data_len() < 165 || swig_token_account.data_len() < 165 {
+            return Err(ProgramError::InvalidAccountData);
+        }
         let swig_token_account_data = unsafe { swig_token_account.borrow_data_unchecked() };
         let swig_token_account_owner = unsafe { swig_token_account_data.get_unchecked(32..64) };
         if unsafe {
@@ -262,7 +266,9 @@ pub fn withdraw_from_sub_account_v1(
         {
             return Err(SwigError::OwnerMismatchTokenAccount.into());
         }
-        if destination_program_owner != token_account_program_owner {
+        if destination_program_owner != token_account_program_owner
+            || token_program.key() != token_account_program_owner
+        {
             return Err(SwigError::InvalidOperation.into());
         }
         let token_transfer = TokenTransfer {
@@ -281,7 +287,13 @@ pub fn withdraw_from_sub_account_v1(
         token_transfer.invoke_signed(&[signer.into()])?;
     } else {
         // SOL transfer from system-owned sub-account to swig account
-        if amount > ctx.accounts.sub_account.lamports() {
+        let reserve = if reserve_rent {
+            use pinocchio::sysvars::{rent::Rent, Sysvar};
+            crate::util::rent::minimum_balance(&Rent::get()?, ctx.accounts.sub_account.data_len())
+        } else {
+            0
+        };
+        if amount > ctx.accounts.sub_account.lamports().saturating_sub(reserve) {
             return Err(SwigAuthenticateError::PermissionDeniedInsufficientBalance.into());
         }
 

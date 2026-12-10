@@ -49,7 +49,9 @@ impl SolRecurringDestinationLimit {
     pub fn run(&mut self, lamport_diff: u64, current_slot: u64) -> Result<(), ProgramError> {
         // Reset the limit if the time window has expired and the operation would fit in
         // a fresh window
-        if current_slot - self.last_reset > self.window && lamport_diff <= self.recurring_amount {
+        if current_slot.saturating_sub(self.last_reset) > self.window
+            && lamport_diff <= self.recurring_amount
+        {
             self.current_amount = self.recurring_amount;
             self.last_reset = current_slot;
         }
@@ -155,4 +157,9 @@ impl<'a> Actionable<'a> for SolRecurringDestinationLimit {
 
         Ok(true)
     }
+}
+
+#[cfg(test)]
+mod slot_regression {
+    include!("../../tests/unit/sol_destination_clock.rs");
 }

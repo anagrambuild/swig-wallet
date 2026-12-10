@@ -65,7 +65,7 @@ fn stored_zero_window_recurring_actions_fail_without_mutating_state() {
         program_scope.run(1, Some(1)),
         Err(ProgramError::InvalidArgument)
     ));
-    assert_eq!(program_scope.current_amount, 5);
+    assert_eq!({ program_scope.current_amount }, 5);
     assert_eq!(program_scope.last_reset, 0);
 }
 
@@ -93,5 +93,17 @@ fn program_scope_layout_uses_the_runtime_scope_type_representation() {
     let nonzero_window_layout = program_scope
         .into_bytes()
         .and_then(<ProgramScope as Actionable>::valid_layout);
-    assert!(matches!(nonzero_window_layout, Ok(true)));
+    assert!(matches!(nonzero_window_layout, Ok(false)));
+    for scope_type in [0x100, 0x101, 0x102, u64::MAX] {
+        program_scope.scope_type = scope_type;
+        assert_eq!(
+            program_scope.run(1, Some(1)),
+            Err(swig_state::SwigAuthenticateError::InvalidDataPayload.into())
+        );
+        assert_eq!({ program_scope.current_amount }, 0);
+        assert_eq!(program_scope.last_reset, 0);
+    }
+    program_scope.scope_type = ProgramScopeType::RecurringLimit as u64;
+    assert_eq!(program_scope.run(1, Some(1)), Ok(()));
+    assert_eq!({ program_scope.current_amount }, 1);
 }

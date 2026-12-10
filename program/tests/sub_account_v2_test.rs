@@ -677,8 +677,8 @@ fn test_close_sub_account_v2_sweeps_lamports_and_unblocks_parent_close() {
         wallet_before + state_lamports + asset_lamports
     );
 
-    // Drain the parent wallet PDA before the existing CloseSwigV1 empty-wallet
-    // check, then prove the zero-child guard permits final closure.
+    // Withdraw spendable SOL while preserving the parent wallet's rent, then
+    // prove the zero-child guard permits CloseSwigV1 to reclaim that rent.
     let destination = Keypair::new();
     context.svm.airdrop(&destination.pubkey(), 0).unwrap();
     let wallet_lamports = context
@@ -686,15 +686,20 @@ fn test_close_sub_account_v2_sweeps_lamports_and_unblocks_parent_close() {
         .get_account(&swig_wallet_address)
         .unwrap()
         .lamports;
-    let drain = solana_system_interface::instruction::transfer(
+    let wallet_rent = context.svm.minimum_balance_for_rent_exemption(0);
+    let withdraw = solana_system_interface::instruction::transfer(
         &swig_wallet_address,
         &destination.pubkey(),
-        wallet_lamports,
+        wallet_lamports - wallet_rent,
     );
     let sign =
-        SignV2Instruction::new_ed25519(swig_key, swig_wallet_address, root.pubkey(), drain, 0)
+        SignV2Instruction::new_ed25519(swig_key, swig_wallet_address, root.pubkey(), withdraw, 0)
             .unwrap();
     send(&mut context, &root, sign).unwrap();
+    assert_eq!(
+        context.svm.get_balance(&swig_wallet_address),
+        Some(wallet_rent)
+    );
 
     let close_parent = CloseSwigV1Instruction::new_with_ed25519_authority(
         swig_key,
@@ -1774,4 +1779,67 @@ fn v2_runtime_rejects_legacy_and_malformed_child_state() {
     send_admin(&mut context, &root, close).unwrap();
     assert!(context.svm.get_account(&state).is_none());
     assert_eq!(decode_active_count(&context, &swig), 0);
+}
+
+#[test]
+fn configured_v2_child_rent_survives_maximum_withdrawal() {
+    for configured in [false, true] {
+        let mut context = setup_test_context().unwrap();
+        let (swig, root, creator, id) = setup_v2(&mut context).unwrap();
+        let (state, child) = create_v2(&mut context, &swig, &creator, &id, 0).unwrap();
+        if configured {
+            set_rent_claimer_with_ed25519(&mut context, &swig, &root, 0, Pubkey::new_unique())
+                .unwrap();
+        }
+        let (wallet, _) =
+            Pubkey::find_program_address(&swig_wallet_address_seeds(swig.as_ref()), &program_id());
+        context.svm.airdrop(&child, 1_000_000).unwrap();
+        let reserve = if configured {
+            context.svm.minimum_balance_for_rent_exemption(0)
+        } else {
+            0
+        };
+        let balance = context.svm.get_account(&child).unwrap().lamports;
+        for amount in if configured {
+            vec![balance - reserve + 1, balance - reserve]
+        } else {
+            vec![balance]
+        } {
+            let ix = WithdrawFromSubAccountV2Instruction::new_with_ed25519_authority(
+                swig,
+                creator.pubkey(),
+                creator.pubkey(),
+                state,
+                child,
+                wallet,
+                CREATOR_ROLE_ID,
+                0,
+                amount,
+            )
+            .unwrap();
+            let before = [swig, state, child, wallet].map(|key| context.svm.get_account(&key));
+            let result = send(&mut context, &creator, ix);
+            if amount > balance - reserve {
+                let error = result.unwrap_err();
+                assert!(
+                    format!("{error:?}").contains(&format!(
+                        "Custom({})",
+                        swig_state::SwigAuthenticateError::PermissionDeniedInsufficientBalance
+                            as u32
+                    )),
+                    "{error:?}"
+                );
+                assert_eq!(
+                    [swig, state, child, wallet].map(|key| context.svm.get_account(&key)),
+                    before
+                );
+            } else {
+                result.unwrap();
+                assert_eq!(
+                    context.svm.get_account(&child).map_or(0, |a| a.lamports),
+                    reserve
+                );
+            }
+        }
+    }
 }

@@ -304,6 +304,20 @@ fn v2_validation_key(permission: Permission, data: &[u8]) -> Option<(u16, u32)> 
 pub struct ActionLoader;
 
 impl ActionLoader {
+    /// Validates retained actions whose runtime fields may differ from a new grant.
+    pub fn validate_stored_layout(
+        permission: Permission,
+        data: &[u8],
+    ) -> Result<bool, ProgramError> {
+        match permission {
+            Permission::SubAccount => Ok(data.len() == SubAccount::LEN),
+            Permission::SolRecurringLimit => SolRecurringLimit::valid_stored_layout(data),
+            Permission::StakeRecurringLimit => StakeRecurringLimit::valid_stored_layout(data),
+            Permission::TokenRecurringLimit => TokenRecurringLimit::valid_stored_layout(data),
+            _ => Self::validate_layout(permission, data),
+        }
+    }
+
     /// Validates the layout of action data based on its permission type.
     pub fn validate_layout(permission: Permission, data: &[u8]) -> Result<bool, ProgramError> {
         match permission {
@@ -353,14 +367,14 @@ impl ActionLoader {
     /// `SubAccountV2Create` marker.
     ///
     /// `actions_data` is walked sequentially by `[header][data]`, matching how
-    /// `calculate_num_actions` reads the same buffer.
+    /// `validate_and_count_actions` reads the same buffer.
     pub fn validate_v2_actions(
         actions_data: &[u8],
         sub_account_counter: u32,
     ) -> Result<(), ProgramError> {
         // Single forward pass collecting one packed `(type, subacc_id)` key per
         // V2 action, then sort + adjacent-compare. Roles are capped at 255
-        // actions by `calculate_num_actions`, so this vector stays small.
+        // actions by `validate_and_count_actions`, so this vector stays small.
         let mut keys: alloc::vec::Vec<u64> = alloc::vec::Vec::new();
         let mut non_repeatable_permissions = 0u32;
         let mut has_duplicate_non_repeatable = false;

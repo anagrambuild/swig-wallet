@@ -42,12 +42,12 @@ fn coption_is_key(data: &[u8], off: usize, authority_key: &Pubkey) -> bool {
 }
 
 #[inline(always)]
-pub(super) fn is_token_program(owner: &Pubkey) -> bool {
+pub(crate) fn is_token_program(owner: &Pubkey) -> bool {
     owner == &crate::SPL_TOKEN_ID || owner == &crate::SPL_TOKEN_2022_ID
 }
 
 #[inline(always)]
-pub(super) fn is_token_account(data: &[u8]) -> bool {
+pub(crate) fn is_token_account(data: &[u8]) -> bool {
     let len = data.len();
     (len == TOKEN_ACCOUNT_BASE_DATA_LEN)
         || (len > TOKEN_ACCOUNT_BASE_DATA_LEN

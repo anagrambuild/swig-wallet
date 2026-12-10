@@ -791,6 +791,15 @@ impl<'a> SwigWithRoles<'a> {
 
     /// Looks up a role ID by authority data.
     pub fn lookup_role_id(&'a self, authority_data: &'a [u8]) -> Result<Option<u32>, ProgramError> {
+        self.lookup_role_id_with_type(authority_data, None)
+    }
+
+    /// Finds the first matching role in the requested authority family.
+    pub fn lookup_role_id_with_type(
+        &self,
+        authority_data: &[u8],
+        requested: Option<AuthorityType>,
+    ) -> Result<Option<u32>, ProgramError> {
         let mut cursor = 0;
 
         for _i in 0..self.state.roles {
@@ -847,7 +856,10 @@ impl<'a> SwigWithRoles<'a> {
 
             // Check if this authority matches the provided data
             // The match_data method requires data of the correct length
-            if authority_data.len() >= 32 && authority.match_data(authority_data) {
+            if requested.map_or(true, |kind| kind == auth_type)
+                && authority_data.len() >= 32
+                && authority.match_data(authority_data)
+            {
                 return Ok(Some(position.id()));
             }
 
