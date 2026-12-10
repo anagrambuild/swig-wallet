@@ -21,9 +21,9 @@ use swig_interface::{
 };
 use swig_state::{
     action::{
-        close_swig_authority::CloseSwigAuthority, program_all::ProgramAll,
-        token_destination_limit::TokenDestinationLimit, token_limit::TokenLimit,
-        token_recurring_limit::TokenRecurringLimit,
+        close_swig_authority::CloseSwigAuthority, oracle_limit::OracleLimit,
+        program_all::ProgramAll, token_destination_limit::TokenDestinationLimit,
+        token_limit::TokenLimit, token_recurring_limit::TokenRecurringLimit,
     },
     authority::AuthorityType,
     swig::{swig_wallet_address_seeds, SwigWithRoles},
@@ -354,4 +354,74 @@ fn dedicated_wsol_batch_rejection_restores_every_source_and_budget() {
         SwigAuthenticateError::PermissionDeniedInsufficientBalance as u32,
     );
     assert_eq!(keys.map(|key| context.svm.get_account(&key)), before);
+}
+
+#[test]
+#[cfg(not(feature = "program_scope_test"))]
+fn dedicated_wsol_close_is_refused_to_a_restricted_role_with_an_oracle_limit() {
+    let reserve = Rent::default().minimum_balance(165);
+    let funded = 1_000_000_000 + reserve;
+    for with_token_limit in [false, true] {
+        let mut context = setup_test_context().unwrap();
+        let root = Keypair::new();
+        let authority = Keypair::new();
+        let (swig, _) = create_swig_ed25519(&mut context, &root, rand::random()).unwrap();
+        let wallet =
+            Pubkey::find_program_address(&swig_wallet_address_seeds(swig.as_ref()), &program_id())
+                .0;
+        let destination = Pubkey::new_unique();
+        context.svm.airdrop(&destination, 1_000_000).unwrap();
+        let mut actions = vec![
+            ClientAction::CloseSwigAuthority(CloseSwigAuthority),
+            ClientAction::OracleLimit(OracleLimit { amount: u64::MAX }),
+        ];
+        if with_token_limit {
+            actions.push(ClientAction::TokenLimit(TokenLimit {
+                token_mint: spl_token::native_mint::ID.to_bytes(),
+                current_amount: funded,
+            }));
+        }
+        add_role(&mut context, &swig, &root, &authority, actions);
+        let source = Pubkey::new_unique();
+        let token = spl_token::state::Account {
+            mint: spl_token::native_mint::ID,
+            owner: wallet,
+            amount: 1_000_000_000,
+            state: spl_token::state::AccountState::Initialized,
+            is_native: COption::Some(reserve),
+            ..Default::default()
+        };
+        let mut data = vec![0; spl_token::state::Account::LEN];
+        spl_token::state::Account::pack(token, &mut data).unwrap();
+        context
+            .svm
+            .set_account(
+                source,
+                Account {
+                    lamports: funded,
+                    data,
+                    owner: spl_token::ID,
+                    executable: false,
+                    rent_epoch: 0,
+                },
+            )
+            .unwrap();
+        let keys = [source, destination, wallet, swig];
+        let before = keys.map(|key| context.svm.get_account(&key));
+        let ix = CloseTokenAccountV1Instruction::new_with_ed25519_authority(
+            swig,
+            wallet,
+            authority.pubkey(),
+            destination,
+            spl_token::ID,
+            vec![source],
+            1,
+        )
+        .unwrap();
+        assert_error(
+            send(&mut context, ix, &authority),
+            SwigAuthenticateError::PermissionDeniedMissingPermission as u32,
+        );
+        assert_eq!(keys.map(|key| context.svm.get_account(&key)), before);
+    }
 }
