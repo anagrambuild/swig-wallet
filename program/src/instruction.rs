@@ -153,6 +153,9 @@ pub enum SwigInstruction {
     /// restrict it; its net outflow from a locked account captures (lowers)
     /// those locks, which SignV2 writes back to the Swig account.
     ///
+    /// A limited role holding an oracle limit must end its accounts with the
+    /// instructions sysvar, its Developer Account and the developer signer.
+    ///
     /// Required accounts:
     /// 1. `[writable]` Swig wallet account
     /// 2. `[writable, signer]` Swig wallet address account

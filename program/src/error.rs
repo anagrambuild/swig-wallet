@@ -226,6 +226,8 @@ pub enum SwigError {
     DeveloperSignerMismatch,
     /// The registered developer signer did not sign the transaction
     MissingDeveloperSignature,
+    /// A role with an oracle limit signed without its oracle limit accounts
+    MissingOracleLimitAccounts,
 }
 
 /// Implements conversion from SwigError to ProgramError.

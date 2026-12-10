@@ -55,6 +55,7 @@ solana-compute-budget-interface = "3.0.0"
 once_cell = "1.21.3"
 spl-memo = "=6.0.0"
 solana-secp256r1-program = "3.0.0"
+solana-ed25519-program = "3.0.0"
 openssl = { version = "0.10.72", features = ["vendored"] }
 hex = "0.4.3"
 
