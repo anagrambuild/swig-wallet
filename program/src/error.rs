@@ -212,6 +212,20 @@ pub enum SwigError {
     AuthorizationLockViolated,
     /// A role may not set or change its own maximum lock duration
     AuthorizationLockDurationSelfUpdate,
+    /// The Developer Account was passed as writable
+    WritableDeveloperProofAccount,
+    /// The Developer Account has the wrong owner, layout, or address
+    InvalidDeveloperAccount,
+    /// The Developer Account's `valid_until` has passed
+    DeveloperAccountExpired,
+    /// The Developer Account's tier is below the required tier
+    InsufficientDeveloperTier,
+    /// The Developer Account has no signer registered
+    DeveloperSignerNotSet,
+    /// The developer signer does not match the registered signer
+    DeveloperSignerMismatch,
+    /// The registered developer signer did not sign the transaction
+    MissingDeveloperSignature,
 }
 
 /// Implements conversion from SwigError to ProgramError.
