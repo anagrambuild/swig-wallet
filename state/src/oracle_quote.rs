@@ -3,8 +3,9 @@ use pinocchio_pubkey::pubkey;
 
 use crate::SwigAuthenticateError;
 
-// Temporary devnet key: replace it with the price service's key before any mainnet upgrade.
-pub const ORACLE_QUOTE_SIGNER: Pubkey = pubkey!("C59u111Q9iqcoMzx53UXWaAYCjTgKEtJyQMsDyzh1FNg");
+// The Developer Account Registry admin key signs quotes.
+// Not mainnet-ready: quotes carry no cluster or timestamp; devnet quotes later replay on mainnet.
+pub const ORACLE_QUOTE_SIGNER: Pubkey = pubkey!("G4f3KyYA9Wyz38bjyt25csB1cod3w8WxFoSPYUqwTFad");
 pub const ED25519_PROGRAM_ID: Pubkey = pubkey!("Ed25519SigVerify111111111111111111111111111");
 pub const MAX_AGE_SLOTS: u64 = 16;
 
