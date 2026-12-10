@@ -1159,7 +1159,7 @@ fn consume_general_sol_limit(
         general_limit_applied = true;
     }
     if let Some(entries) = oracle_quote {
-        oracle_limit::charge(actions, entries, &WSOL_MINT, spent)?;
+        oracle_limit::charge(actions, entries, &WSOL_MINT, spent, slot)?;
         general_limit_applied = true;
     }
 
@@ -1189,7 +1189,7 @@ fn consume_general_token_limit(
         general_limit_applied = true;
     }
     if let Some(entries) = oracle_quote {
-        oracle_limit::charge(actions, entries, mint, spent)?;
+        oracle_limit::charge(actions, entries, mint, spent, slot)?;
         general_limit_applied = true;
     }
 

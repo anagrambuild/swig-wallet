@@ -8,7 +8,9 @@ use pinocchio::{
     },
 };
 use swig_state::{
-    action::{oracle_limit::OracleLimit, Action, Permission},
+    action::{
+        oracle_limit::OracleLimit, oracle_recurring_limit::OracleRecurringLimit, Action, Permission,
+    },
     oracle_quote::{quote_entries, signed_message, usd_micros, ED25519_PROGRAM_ID},
     role::RoleMut,
     SwigAuthenticateError, Transmutable,
@@ -30,7 +32,7 @@ pub fn has_oracle_limit(actions_data: &[u8]) -> Result<bool, ProgramError> {
             unsafe { Action::load_unchecked(&actions_data[cursor..cursor + Action::LEN])? };
 
         let permission = action.permission()?;
-        if permission == Permission::OracleLimit {
+        if permission == Permission::OracleLimit || permission == Permission::OracleRecurringLimit {
             return Ok(true);
         }
 
@@ -76,10 +78,14 @@ pub fn charge(
     entries: &[u8],
     mint: &[u8],
     spent: u64,
+    slot: u64,
 ) -> Result<(), ProgramError> {
     let usd_micros = usd_micros(entries, mint, spent)?;
     if let Some(action) = RoleMut::get_action_mut::<OracleLimit>(actions, &[])? {
         action.run(usd_micros)?;
+    }
+    if let Some(action) = RoleMut::get_action_mut::<OracleRecurringLimit>(actions, &[])? {
+        action.run(usd_micros, slot)?;
     }
 
     Ok(())
