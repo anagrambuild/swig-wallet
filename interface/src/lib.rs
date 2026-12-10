@@ -39,6 +39,8 @@ use swig_state::{
         close_swig_authority::CloseSwigAuthority,
         manage_authority::ManageAuthority,
         manage_authorization_locks::ManageAuthorizationLocks,
+        oracle_limit::OracleLimit,
+        oracle_recurring_limit::OracleRecurringLimit,
         program::Program,
         program_all::ProgramAll,
         program_curated::ProgramCurated,
@@ -76,6 +78,8 @@ pub enum ClientAction {
     SolRecurringLimit(SolRecurringLimit),
     SolDestinationLimit(SolDestinationLimit),
     SolRecurringDestinationLimit(SolRecurringDestinationLimit),
+    OracleLimit(OracleLimit),
+    OracleRecurringLimit(OracleRecurringLimit),
     Program(Program),
     ProgramAll(ProgramAll),
     ProgramCurated(ProgramCurated),
@@ -123,6 +127,10 @@ impl ClientAction {
                 Permission::SolRecurringDestinationLimit,
                 SolRecurringDestinationLimit::LEN,
             ),
+            ClientAction::OracleLimit(_) => (Permission::OracleLimit, OracleLimit::LEN),
+            ClientAction::OracleRecurringLimit(_) => {
+                (Permission::OracleRecurringLimit, OracleRecurringLimit::LEN)
+            },
             ClientAction::Program(_) => (Permission::Program, Program::LEN),
             ClientAction::ProgramAll(_) => (Permission::ProgramAll, ProgramAll::LEN),
             ClientAction::ProgramCurated(_) => (Permission::ProgramCurated, ProgramCurated::LEN),
@@ -182,6 +190,8 @@ impl ClientAction {
             ClientAction::SolRecurringLimit(action) => action.into_bytes(),
             ClientAction::SolDestinationLimit(action) => action.into_bytes(),
             ClientAction::SolRecurringDestinationLimit(action) => action.into_bytes(),
+            ClientAction::OracleLimit(action) => action.into_bytes(),
+            ClientAction::OracleRecurringLimit(action) => action.into_bytes(),
             ClientAction::Program(action) => action.into_bytes(),
             ClientAction::ProgramAll(action) => action.into_bytes(),
             ClientAction::ProgramCurated(action) => action.into_bytes(),
@@ -735,6 +745,31 @@ impl SignV2Instruction {
         Ok(vec![preceding_instruction, sign_ix])
     }
 
+    pub fn new_ed25519_with_oracle_limit(
+        swig_account: Pubkey,
+        swig_wallet_address: Pubkey,
+        authority: Pubkey,
+        inner_instruction: Instruction,
+        role_id: u32,
+        transaction_signers: &[Pubkey],
+        oracle_limit: &OracleLimitAccounts,
+    ) -> anyhow::Result<Instruction> {
+        let mut instruction = Self::new_ed25519_with_signers(
+            swig_account,
+            swig_wallet_address,
+            authority,
+            inner_instruction,
+            role_id,
+            transaction_signers,
+        )?;
+        instruction.accounts.push(AccountMeta::new_readonly(
+            solana_sdk::sysvar::instructions::ID,
+            false,
+        ));
+        oracle_limit.append(&mut instruction.accounts)?;
+        Ok(instruction)
+    }
+
     pub fn new_secp256k1<F>(
         swig_account: Pubkey,
         swig_wallet_address: Pubkey,
@@ -923,6 +958,29 @@ impl From<Pubkey> for AuthorityRentAccounts {
             payer,
             rent_claimer: None,
         }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub struct OracleLimitAccounts {
+    pub developer_account: Pubkey,
+    pub developer_signer: Pubkey,
+    /// True when the developer signer pays the fee: secp256k1 and secp256r1 sign account flags.
+    pub developer_signer_writable: bool,
+}
+
+impl OracleLimitAccounts {
+    fn append(&self, accounts: &mut Vec<AccountMeta>) -> anyhow::Result<()> {
+        if accounts.len() + 2 > MAX_ACCOUNTS {
+            return Err(CompactInstructionError::TooManyAccounts.into());
+        }
+        accounts.push(AccountMeta::new_readonly(self.developer_account, false));
+        accounts.push(AccountMeta {
+            pubkey: self.developer_signer,
+            is_signer: true,
+            is_writable: self.developer_signer_writable,
+        });
+        Ok(())
     }
 }
 
@@ -4436,6 +4494,57 @@ mod tests {
             0,
         )
         .unwrap_err();
+        assert_eq!(
+            error.downcast_ref::<CompactInstructionError>(),
+            Some(&CompactInstructionError::TooManyAccounts)
+        );
+    }
+
+    #[test]
+    fn oracle_limit_tail_fits_within_max_accounts() {
+        fn inner_instruction(account_count: usize) -> Instruction {
+            Instruction {
+                program_id: Pubkey::new_unique(),
+                accounts: (0..account_count)
+                    .map(|_| AccountMeta::new_readonly(Pubkey::new_unique(), false))
+                    .collect(),
+                data: Vec::new(),
+            }
+        }
+
+        let oracle_limit = OracleLimitAccounts {
+            developer_account: Pubkey::new_unique(),
+            developer_signer: Pubkey::new_unique(),
+            developer_signer_writable: false,
+        };
+        let sign = |account_count: usize| {
+            SignV2Instruction::new_ed25519_with_oracle_limit(
+                Pubkey::new_unique(),
+                Pubkey::new_unique(),
+                Pubkey::new_unique(),
+                inner_instruction(account_count),
+                0,
+                &[],
+                &oracle_limit,
+            )
+        };
+
+        let instruction = sign(247).unwrap();
+        let tail: Vec<Pubkey> = instruction.accounts[MAX_ACCOUNTS - 3..]
+            .iter()
+            .map(|account| account.pubkey)
+            .collect();
+        assert_eq!(instruction.accounts.len(), MAX_ACCOUNTS);
+        assert_eq!(
+            tail,
+            [
+                solana_sdk::sysvar::instructions::ID,
+                oracle_limit.developer_account,
+                oracle_limit.developer_signer,
+            ]
+        );
+
+        let error = sign(248).unwrap_err();
         assert_eq!(
             error.downcast_ref::<CompactInstructionError>(),
             Some(&CompactInstructionError::TooManyAccounts)
