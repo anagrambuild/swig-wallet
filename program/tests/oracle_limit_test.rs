@@ -7,7 +7,9 @@ use litesvm::{
     LiteSVM,
 };
 use litesvm_token::spl_token;
-use solana_ed25519_program::new_ed25519_instruction_with_signature;
+use solana_ed25519_program::{
+    new_ed25519_instruction_with_signature, offsets_to_ed25519_instruction, Ed25519SignatureOffsets,
+};
 use solana_sdk::{
     account::Account,
     clock::Clock,
@@ -27,7 +29,7 @@ use swig_interface::{AuthorityConfig, ClientAction, OracleLimitAccounts, SignV2I
 use swig_state::{
     action::{all::All, oracle_limit::OracleLimit, program_all::ProgramAll},
     authority::AuthorityType,
-    oracle_quote::DOMAIN,
+    oracle_quote::{DOMAIN, MAX_AGE_SLOTS, ORACLE_QUOTE_SIGNER},
     swig::{swig_wallet_address_seeds, SwigWithRoles},
     SwigAuthenticateError,
 };
@@ -58,6 +60,36 @@ fn quote_message(slot: u64, entries: &[(Pubkey, (u64, u8))]) -> Vec<u8> {
 fn quote_instruction(signer: &Keypair, message: &[u8]) -> Instruction {
     let signature = <[u8; 64]>::from(signer.sign_message(message));
     new_ed25519_instruction_with_signature(message, &signature, &signer.pubkey().to_bytes())
+}
+
+fn quote_instruction_at(
+    signer: &Keypair,
+    message: &[u8],
+    signatures: usize,
+    public_key_offset: u16,
+    signature_offset: u16,
+) -> Instruction {
+    let header = (2 + 14 * signatures) as u16;
+    let message_offset = header + 96;
+    let offsets = Ed25519SignatureOffsets {
+        signature_offset,
+        signature_instruction_index: u16::MAX,
+        public_key_offset,
+        public_key_instruction_index: u16::MAX,
+        message_data_offset: message_offset,
+        message_data_size: message.len() as u16,
+        message_instruction_index: u16::MAX,
+    };
+    let mut instruction = offsets_to_ed25519_instruction(&vec![offsets; signatures]);
+    let mut body = vec![0u8; 96];
+    let key_at = (public_key_offset - header) as usize;
+    let signature_at = (signature_offset - header) as usize;
+    body[key_at..key_at + 32].copy_from_slice(signer.pubkey().as_ref());
+    body[signature_at..signature_at + 64]
+        .copy_from_slice(&<[u8; 64]>::from(signer.sign_message(message)));
+    instruction.data.extend_from_slice(&body);
+    instruction.data.extend_from_slice(message);
+    instruction
 }
 
 fn developer_account_data(bump: u8, tier: u8, signer: &Pubkey, valid_until: i64) -> Vec<u8> {
@@ -111,7 +143,19 @@ struct Fixture {
 impl Fixture {
     fn new() -> Self {
         let quote_signer = Keypair::new();
-        let program = std::fs::read("../target/deploy/swig.so").unwrap();
+        let mut program = std::fs::read("../target/deploy/swig.so").unwrap();
+        let trusted: Vec<usize> = program
+            .windows(32)
+            .enumerate()
+            .filter(|(_, window)| *window == ORACLE_QUOTE_SIGNER.as_slice())
+            .map(|(at, _)| at)
+            .collect();
+        assert_eq!(
+            trusted.len(),
+            1,
+            "the trusted quote key must occur exactly once in swig.so"
+        );
+        program[trusted[0]..trusted[0] + 32].copy_from_slice(quote_signer.pubkey().as_ref());
 
         let mut svm = LiteSVM::new();
         svm.add_program(program_id(), &program).unwrap();
@@ -551,6 +595,137 @@ fn developer_signer_that_did_not_sign_is_rejected() {
     );
 }
 
+fn assert_quote_rejected(
+    fixture: &mut Fixture,
+    authority: &Keypair,
+    instructions: Vec<Instruction>,
+    index: u8,
+    code: SwigAuthenticateError,
+) {
+    let before = fixture.snapshot();
+    let result = fixture.send_ed25519(authority, &instructions);
+    assert_error(result, index, code as u32);
+    assert_eq!(fixture.snapshot(), before);
+}
+
+fn sol_quote_message(slot: u64) -> Vec<u8> {
+    quote_message(slot, &[(spl_token::native_mint::ID, SOL_RATE)])
+}
+
+#[test_log::test]
+fn missing_quote_is_rejected() {
+    let (mut fixture, authority, role_id) = sol_fixture();
+    let sign = fixture.ed25519_sign(&authority, role_id, fixture.sol_transfer(TRANSFER));
+    assert_quote_rejected(
+        &mut fixture,
+        &authority,
+        vec![sign],
+        0,
+        SwigAuthenticateError::PermissionDeniedOracleQuoteMissing,
+    );
+}
+
+#[test_log::test]
+fn quote_after_sign_is_rejected() {
+    let (mut fixture, authority, role_id) = sol_fixture();
+    let sign = fixture.ed25519_sign(&authority, role_id, fixture.sol_transfer(TRANSFER));
+    let quote = fixture.sol_quote();
+    assert_quote_rejected(
+        &mut fixture,
+        &authority,
+        vec![sign, quote],
+        0,
+        SwigAuthenticateError::PermissionDeniedOracleQuoteMissing,
+    );
+}
+
+#[test_log::test]
+fn quote_signed_by_another_key_is_rejected() {
+    let (mut fixture, authority, role_id) = sol_fixture();
+    let sign = fixture.ed25519_sign(&authority, role_id, fixture.sol_transfer(TRANSFER));
+    let quote = quote_instruction(&Keypair::new(), &sol_quote_message(START_SLOT));
+    assert_quote_rejected(
+        &mut fixture,
+        &authority,
+        vec![quote, sign],
+        1,
+        SwigAuthenticateError::PermissionDeniedOracleQuoteUntrustedSigner,
+    );
+}
+
+#[test_log::test]
+fn quote_with_two_signatures_is_rejected() {
+    let (mut fixture, authority, role_id) = sol_fixture();
+    let sign = fixture.ed25519_sign(&authority, role_id, fixture.sol_transfer(TRANSFER));
+    let (public_key_offset, signature_offset) = (30, 62);
+    let quote = quote_instruction_at(
+        &fixture.quote_signer,
+        &sol_quote_message(START_SLOT),
+        2,
+        public_key_offset,
+        signature_offset,
+    );
+    assert_quote_rejected(
+        &mut fixture,
+        &authority,
+        vec![quote, sign],
+        1,
+        SwigAuthenticateError::PermissionDeniedOracleQuoteMalformed,
+    );
+}
+
+#[test_log::test]
+fn quote_with_non_canonical_offsets_is_rejected() {
+    let (mut fixture, authority, role_id) = sol_fixture();
+    let sign = fixture.ed25519_sign(&authority, role_id, fixture.sol_transfer(TRANSFER));
+    let (public_key_offset, signature_offset) = (80, 16);
+    let quote = quote_instruction_at(
+        &fixture.quote_signer,
+        &sol_quote_message(START_SLOT),
+        1,
+        public_key_offset,
+        signature_offset,
+    );
+    assert_quote_rejected(
+        &mut fixture,
+        &authority,
+        vec![quote, sign],
+        1,
+        SwigAuthenticateError::PermissionDeniedOracleQuoteMalformed,
+    );
+}
+
+#[test_log::test]
+fn quote_older_than_its_maximum_age_is_rejected() {
+    let (mut fixture, authority, role_id) = sol_fixture();
+    let sign = fixture.ed25519_sign(&authority, role_id, fixture.sol_transfer(TRANSFER));
+    let quote = quote_instruction(
+        &fixture.quote_signer,
+        &sol_quote_message(START_SLOT - MAX_AGE_SLOTS - 1),
+    );
+    assert_quote_rejected(
+        &mut fixture,
+        &authority,
+        vec![quote, sign],
+        1,
+        SwigAuthenticateError::PermissionDeniedOracleQuoteStale,
+    );
+}
+
+#[test_log::test]
+fn quote_from_a_future_slot_is_rejected() {
+    let (mut fixture, authority, role_id) = sol_fixture();
+    let sign = fixture.ed25519_sign(&authority, role_id, fixture.sol_transfer(TRANSFER));
+    let quote = quote_instruction(&fixture.quote_signer, &sol_quote_message(START_SLOT + 1));
+    assert_quote_rejected(
+        &mut fixture,
+        &authority,
+        vec![quote, sign],
+        1,
+        SwigAuthenticateError::PermissionDeniedOracleQuoteStale,
+    );
+}
+
 #[test_log::test]
 fn zero_lamport_spend_without_the_tail_is_rejected() {
     let (mut fixture, authority, role_id) = sol_fixture();
@@ -576,6 +751,19 @@ fn zero_lamport_spend_without_the_tail_is_rejected() {
 }
 
 #[test_log::test]
+fn zero_lamport_spend_without_a_quote_is_rejected() {
+    let (mut fixture, authority, role_id) = sol_fixture();
+    let sign = fixture.ed25519_sign(&authority, role_id, fixture.sol_transfer(0));
+    assert_quote_rejected(
+        &mut fixture,
+        &authority,
+        vec![sign],
+        0,
+        SwigAuthenticateError::PermissionDeniedOracleQuoteMissing,
+    );
+}
+
+#[test_log::test]
 fn expired_developer_account_is_rejected_before_the_transfer_runs() {
     let (mut fixture, authority, role_id) = sol_fixture();
     let signer = fixture.developer_signer.pubkey();
@@ -588,4 +776,20 @@ fn expired_developer_account_is_rejected_before_the_transfer_runs() {
         sign,
         SwigError::DeveloperAccountExpired as u32,
     );
+}
+
+#[test_log::test]
+fn tampered_quote_fails_in_the_ed25519_precompile() {
+    let (mut fixture, authority, role_id) = sol_fixture();
+    let sign = fixture.ed25519_sign(&authority, role_id, fixture.sol_transfer(TRANSFER));
+    let mut quote = fixture.sol_quote();
+    let last = quote.data.len() - 1;
+    quote.data[last] ^= 1;
+    let before = fixture.snapshot();
+    assert_error(
+        fixture.send_ed25519(&authority, &[quote, sign]),
+        0,
+        PRECOMPILE_INVALID_SIGNATURE,
+    );
+    assert_eq!(fixture.snapshot(), before);
 }

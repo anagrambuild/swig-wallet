@@ -1,11 +1,16 @@
 use pinocchio::{
     account_info::AccountInfo,
     program_error::ProgramError,
-    sysvars::{clock::Clock, instructions::INSTRUCTIONS_ID, Sysvar},
+    sysvars::{
+        clock::Clock,
+        instructions::{Instructions, INSTRUCTIONS_ID},
+        Sysvar,
+    },
 };
 use swig_state::{
     action::{Action, Permission},
-    Transmutable,
+    oracle_quote::{quote_entries, signed_message, ED25519_PROGRAM_ID},
+    SwigAuthenticateError, Transmutable,
 };
 
 use crate::{
@@ -34,7 +39,7 @@ pub fn has_oracle_limit(actions_data: &[u8]) -> Result<bool, ProgramError> {
     Ok(false)
 }
 
-pub fn check_tail(all_accounts: &[AccountInfo]) -> Result<(), ProgramError> {
+pub fn load_quote(all_accounts: &[AccountInfo], slot: u64) -> Result<&[u8], ProgramError> {
     let [.., instructions, developer_account, developer_signer] = all_accounts else {
         return Err(SwigError::MissingOracleLimitAccounts.into());
     };
@@ -48,5 +53,19 @@ pub fn check_tail(all_accounts: &[AccountInfo]) -> Result<(), ProgramError> {
         Clock::get()?.unix_timestamp,
     )?;
 
-    Ok(())
+    let sysvar_data = unsafe { instructions.borrow_data_unchecked() };
+    let ixs = unsafe { Instructions::new_unchecked(sysvar_data) };
+    let mut index = ixs.load_current_index() as usize;
+    while index > 0 {
+        index -= 1;
+        let instruction = ixs.load_instruction_at(index)?;
+        if instruction.get_program_id() == &ED25519_PROGRAM_ID {
+            let data = instruction.get_instruction_data();
+            // The bytes live in the sysvar account, not in `instruction`.
+            let data = unsafe { core::slice::from_raw_parts(data.as_ptr(), data.len()) };
+            return quote_entries(signed_message(data)?, slot);
+        }
+    }
+
+    Err(SwigAuthenticateError::PermissionDeniedOracleQuoteMissing.into())
 }

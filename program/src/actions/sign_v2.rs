@@ -375,7 +375,7 @@ pub fn sign_v2(
         && RoleMut::get_action_mut::<ProgramCurated>(role.actions, &[])?.is_some();
     let mut check_wallet_shape = false;
     if oracle_limit::has_oracle_limit(role.actions)? {
-        oracle_limit::check_tail(all_accounts)?;
+        oracle_limit::load_quote(all_accounts, slot)?;
     }
     // Charge encoded transfer amounts before the config integrity snapshot.
     // Each CPI's actual debit is checked separately against its own transfer.
