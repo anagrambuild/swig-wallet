@@ -41,7 +41,8 @@ use swig_state::{
     swig::{
         swig_account_signer, swig_wallet_address_seeds_with_bump, swig_wallet_address_signer, Swig,
     },
-    Discriminator, IntoBytes, SwigAuthenticateError, TokenLamports, Transmutable, TransmutableMut,
+    Discriminator, IntoBytes, StakeAccountState, SwigAuthenticateError, TokenLamports,
+    Transmutable, TransmutableMut,
 };
 
 use crate::{
@@ -65,6 +66,8 @@ use super::close_token_account_v1::{read_token_2022_native_reserve, TOKEN_2022_N
 
 pub const INSTRUCTION_SYSVAR_ACCOUNT: Pubkey =
     from_str("Sysvar1nstructions1111111111111111111111111");
+const ASSOCIATED_TOKEN_PROGRAM_ID: Pubkey =
+    from_str("ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL");
 
 /// Exclude range for token account balance field (bytes 64-72)
 const TOKEN_BALANCE_EXCLUDE_RANGE: core::ops::Range<usize> = 64..72;
@@ -106,9 +109,14 @@ pub(super) const TOKEN_ACCOUNT_BASE_DATA_LEN: usize = 165;
 const TOKEN_MINT_RANGE: core::ops::Range<usize> = 0..32;
 const TOKEN_AUTHORITY_RANGE: core::ops::Range<usize> = 32..64;
 const TOKEN_BALANCE_RANGE: core::ops::Range<usize> = 64..72;
+const TOKEN_DELEGATE_OPTION_RANGE: core::ops::Range<usize> = 72..76;
 pub(super) const TOKEN_STATE_INDEX: usize = 108;
+const TOKEN_CLOSE_AUTHORITY_OPTION_RANGE: core::ops::Range<usize> = 129..133;
 
 /// Stake account field ranges
+const STAKE_ACCOUNT_DATA_LEN: usize = 200;
+const STAKE_STAKER_RANGE: core::ops::Range<usize> = 12..44;
+const STAKE_WITHDRAWER_RANGE: core::ops::Range<usize> = 44..76;
 const STAKE_BALANCE_RANGE: core::ops::Range<usize> = 156..164;
 
 /// Account state constants
@@ -420,6 +428,11 @@ fn execute_sign_v2(
     // Fee offsets are selected once from pre-CPI extension metadata.
     const UNINIT_FEE_OFFSET: MaybeUninit<Option<u16>> = MaybeUninit::uninit();
     let mut token_fee_offsets = [UNINIT_FEE_OFFSET; MAX_ACCOUNT_SNAPSHOTS];
+    // Writable accounts that were unclassified and not initialized token accounts at
+    // entry. Used to detect newly created wallet/config ATAs whose owner was also
+    // changed away from the wallet inside the same SignV2 without penalizing
+    // pre-existing third-party token accounts (e.g. transfer recipients).
+    let mut uninitialized_token_candidates = [0u64; DESTINATION_LIMIT_WORD_COUNT];
 
     let mut total_sol_spent: u64 = 0;
 
@@ -531,6 +544,14 @@ fn execute_sign_v2(
                     // Scoped accounts already have role-specific integrity checks.
                     // Capture only accounts outside the acting role's scope.
                     isolation.snapshot(index)?;
+                    #[cfg(not(feature = "program_scope_test"))]
+                    if !((account.is_owned_by(&SPL_TOKEN_ID)
+                        || account.is_owned_by(&SPL_TOKEN_2022_ID))
+                        && data.len() >= TOKEN_ACCOUNT_BASE_DATA_LEN)
+                    {
+                        uninitialized_token_candidates[index / DESTINATION_LIMIT_BITS_PER_WORD] |=
+                            1u64 << (index % DESTINATION_LIMIT_BITS_PER_WORD);
+                    }
                     None
                 }
             },
@@ -763,6 +784,45 @@ fn execute_sign_v2(
                         }
 
                         *balance = current;
+                    },
+                    AccountClassification::None => {
+                        let owner = account.owner();
+                        #[cfg(not(feature = "program_scope_test"))]
+                        if owner == &SPL_TOKEN_ID || owner == &SPL_TOKEN_2022_ID {
+                            let is_candidate = account_has_destination_limit(
+                                &uninitialized_token_candidates,
+                                account_index,
+                            );
+                            let data = unsafe { account.borrow_data_unchecked() };
+                            if data.len() >= TOKEN_ACCOUNT_BASE_DATA_LEN
+                                && (is_candidate
+                                    || &data[TOKEN_AUTHORITY_RANGE]
+                                        == ctx.accounts.swig_wallet_address.key()
+                                    || &data[TOKEN_AUTHORITY_RANGE] == ctx.accounts.swig.key())
+                            {
+                                check_and_promote_created_token_account(
+                                    account_index,
+                                    account,
+                                    ctx.accounts.swig.key(),
+                                    ctx.accounts.swig_wallet_address.key(),
+                                    classifier,
+                                    account_snapshots,
+                                    &mut token_fee_offsets,
+                                    &mut uninitialized_token_candidates,
+                                )?;
+                            }
+                            continue;
+                        }
+                        if owner == &crate::STAKING_ID {
+                            check_and_promote_created_stake_account(
+                                account_index,
+                                account,
+                                ctx.accounts.swig.key(),
+                                ctx.accounts.swig_wallet_address.key(),
+                                classifier,
+                                account_snapshots,
+                            )?;
+                        }
                     },
                     _ => {},
                 }
@@ -1001,6 +1061,208 @@ fn execute_sign_v2(
             slot,
         )?;
     }
+    Ok(())
+}
+
+/// Inspects an unclassified writable account that is now owned by SPL Token or
+/// Token-2022 after a CPI.
+///
+/// If the account is owned by the Swig wallet or config PDA, requires a clean
+/// initial state (initialized, no delegate, no close authority) and promotes it
+/// to `AccountClassification::SwigTokenAccount` with an integrity snapshot so
+/// subsequent CPIs cannot mutate its authorities or spend/close it unchecked.
+///
+/// If the account was uninitialized at entry and is now owned by a third party,
+/// verifies that it does not sit at the wallet's or config's canonical ATA
+/// address (preventing `create_ata` + `SetAuthority(AccountOwner)` takeover).
+#[cfg(not(feature = "program_scope_test"))]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn check_and_promote_created_token_account(
+    index: usize,
+    account: &AccountInfo,
+    config_key: &Pubkey,
+    wallet_key: &Pubkey,
+    classifier: &mut AccountClassification,
+    account_snapshots: &mut [MaybeUninit<[u8; 32]>; MAX_ACCOUNT_SNAPSHOTS],
+    token_fee_offsets: &mut [MaybeUninit<Option<u16>>; MAX_ACCOUNT_SNAPSHOTS],
+    uninitialized_token_candidates: &mut [u64; DESTINATION_LIMIT_WORD_COUNT],
+) -> ProgramResult {
+    let data = unsafe { account.borrow_data_unchecked() };
+    if data.len() < TOKEN_ACCOUNT_BASE_DATA_LEN {
+        return Ok(());
+    }
+    let state = data[TOKEN_STATE_INDEX];
+    if state == 0 {
+        return Ok(());
+    }
+
+    let owner = account.owner();
+    let authority = &data[TOKEN_AUTHORITY_RANGE];
+    let is_wallet_owned = authority == wallet_key || authority == config_key;
+
+    let word_idx = index / DESTINATION_LIMIT_BITS_PER_WORD;
+    let bit_mask = 1u64 << (index % DESTINATION_LIMIT_BITS_PER_WORD);
+
+    if is_wallet_owned {
+        if state != TOKEN_ACCOUNT_INITIALIZED_STATE
+            || data[TOKEN_DELEGATE_OPTION_RANGE] != [0; 4]
+            || data[TOKEN_CLOSE_AUTHORITY_OPTION_RANGE] != [0; 4]
+        {
+            return Err(SwigError::AccountDataModifiedUnexpectedly.into());
+        }
+
+        let mint: [u8; 32] = data[TOKEN_MINT_RANGE]
+            .try_into()
+            .map_err(|_| ProgramError::InvalidAccountData)?;
+        let mut balance = u64::from_le_bytes(
+            data[TOKEN_BALANCE_RANGE]
+                .try_into()
+                .map_err(|_| ProgramError::InvalidAccountData)?,
+        );
+        let mut lamports = TokenLamports::Untracked;
+
+        let native_mint = if owner == &SPL_TOKEN_ID {
+            Some(WSOL_MINT)
+        } else if owner == &SPL_TOKEN_2022_ID {
+            Some(TOKEN_2022_NATIVE_MINT)
+        } else {
+            None
+        };
+        let exclude_ranges = if native_mint.map(|m| m == mint).unwrap_or(false) {
+            let reserve = read_native_reserve(owner, data)?;
+            if authority != wallet_key {
+                return Err(
+                    SwigAuthenticateError::PermissionDeniedTokenAccountAuthorityNotSwig.into(),
+                );
+            }
+            balance = wsol_accounted_balance(balance, reserve, account.lamports())?;
+            lamports = TokenLamports::Wrapped { reserve };
+            WSOL_EXCLUDE_RANGES
+        } else {
+            if owner == &SPL_TOKEN_2022_ID {
+                lamports = TokenLamports::NonNative2022 {
+                    balance: account.lamports(),
+                    data_len: u32::try_from(data.len())
+                        .map_err(|_| ProgramError::InvalidAccountData)?,
+                };
+            }
+            TOKEN_EXCLUDE_RANGES
+        };
+
+        let fee_offset = transfer_fee_amount_offset(data, owner)?;
+        if index >= MAX_ACCOUNT_SNAPSHOTS {
+            return Err(SwigError::InvalidAccountsLength.into());
+        }
+        let hash = hash_with_transfer_fee(data, owner, exclude_ranges, fee_offset)?;
+        token_fee_offsets[index].write(fee_offset);
+        account_snapshots[index].write(hash);
+        *classifier = AccountClassification::SwigTokenAccount {
+            mint,
+            balance,
+            lamports,
+            spent: 0,
+        };
+        if let Some(word) = uninitialized_token_candidates.get_mut(word_idx) {
+            *word &= !bit_mask;
+        }
+        return Ok(());
+    }
+
+    if uninitialized_token_candidates
+        .get(word_idx)
+        .is_some_and(|word| (word & bit_mask) != 0)
+    {
+        let mint = &data[TOKEN_MINT_RANGE];
+        let (wallet_ata, _) = pinocchio::pubkey::find_program_address(
+            &[wallet_key.as_ref(), owner.as_ref(), mint],
+            &ASSOCIATED_TOKEN_PROGRAM_ID,
+        );
+        if account.key() == &wallet_ata {
+            return Err(SwigError::AccountDataModifiedUnexpectedly.into());
+        }
+        let (config_ata, _) = pinocchio::pubkey::find_program_address(
+            &[config_key.as_ref(), owner.as_ref(), mint],
+            &ASSOCIATED_TOKEN_PROGRAM_ID,
+        );
+        if account.key() == &config_ata {
+            return Err(SwigError::AccountDataModifiedUnexpectedly.into());
+        }
+        uninitialized_token_candidates[word_idx] &= !bit_mask;
+    }
+
+    Ok(())
+}
+
+/// Inspects an unclassified writable account that is now owned by the Stake
+/// program after a CPI.
+///
+/// If either the authorized staker or withdrawer is the Swig wallet or config
+/// PDA, requires both authorities to match (preventing a limited role from
+/// installing itself as staker on a newly created wallet stake account) and
+/// promotes the account to `AccountClassification::SwigStakeAccount`.
+#[inline(never)]
+fn check_and_promote_created_stake_account(
+    index: usize,
+    account: &AccountInfo,
+    config_key: &Pubkey,
+    wallet_key: &Pubkey,
+    classifier: &mut AccountClassification,
+    account_snapshots: &mut [MaybeUninit<[u8; 32]>; MAX_ACCOUNT_SNAPSHOTS],
+) -> ProgramResult {
+    let data = unsafe { account.borrow_data_unchecked() };
+    if data.len() < STAKE_ACCOUNT_DATA_LEN {
+        return Ok(());
+    }
+    let state_value = u32::from_le_bytes(
+        data[0..4]
+            .try_into()
+            .map_err(|_| ProgramError::InvalidAccountData)?,
+    );
+    if state_value == 0 {
+        return Ok(());
+    }
+
+    let staker = &data[STAKE_STAKER_RANGE];
+    let withdrawer = &data[STAKE_WITHDRAWER_RANGE];
+    let staker_is_wallet = staker == wallet_key || staker == config_key;
+    let withdrawer_is_wallet = withdrawer == wallet_key || withdrawer == config_key;
+    if !staker_is_wallet && !withdrawer_is_wallet {
+        return Ok(());
+    }
+    if staker != withdrawer {
+        return Err(SwigError::AccountDataModifiedUnexpectedly.into());
+    }
+
+    let state = match state_value {
+        1 => StakeAccountState::Initialized,
+        2 => StakeAccountState::Stake,
+        3 => StakeAccountState::RewardsPool,
+        _ => return Err(ProgramError::InvalidAccountData),
+    };
+    let stake_amount = u64::from_le_bytes(
+        data[STAKE_BALANCE_RANGE]
+            .try_into()
+            .map_err(|_| ProgramError::InvalidAccountData)?,
+    );
+
+    if index >= MAX_ACCOUNT_SNAPSHOTS {
+        return Err(SwigError::InvalidAccountsLength.into());
+    }
+    let exclude_ranges = [STAKE_STATE_EXCLUDE_RANGE, STAKE_DELEGATION_EXCLUDE_RANGE];
+    let hash = hash_except(data, account.owner(), &exclude_ranges);
+    account_snapshots[index].write(hash);
+
+    *classifier = AccountClassification::SwigStakeAccount {
+        state,
+        balance: stake_amount,
+        lamports: account.lamports(),
+        spent: if matches!(state, StakeAccountState::Stake) {
+            stake_amount
+        } else {
+            0
+        },
+    };
     Ok(())
 }
 
