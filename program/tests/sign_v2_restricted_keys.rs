@@ -1142,3 +1142,140 @@ fn new_account_keypair_can_sign_creation_with_personal_rent_payer() {
         rent
     );
 }
+
+#[test]
+fn sign_v2_blocks_cross_cpi_creation_rent_laundering() {
+    let mut context = setup_test_context().unwrap();
+    let alice = Keypair::new();
+    let created = Keypair::new();
+    let attacker = Keypair::new();
+    let (swig, _) = create_swig_ed25519(&mut context, &alice, rand::random()).unwrap();
+    let wallet =
+        Pubkey::find_program_address(&swig_wallet_address_seeds(swig.as_ref()), &program_id()).0;
+    context
+        .svm
+        .airdrop(&alice.pubkey(), 10_000_000_000)
+        .unwrap();
+    context.svm.airdrop(&wallet, 10_000_000_000).unwrap();
+
+    // CPI 1: wallet (not Alice) pays rent for a newly created 10 KiB account.
+    // CPI 2: attempts to launder that creation rent credit to steal SOL from Alice.
+    let space = 10_240usize;
+    let rent = context.svm.minimum_balance_for_rent_exemption(space);
+    let program_owner = Pubkey::new_unique();
+    let create_ix = solana_system_interface::instruction::create_account(
+        &wallet,
+        &created.pubkey(),
+        rent,
+        space as u64,
+        &program_owner,
+    );
+    let steal_ix =
+        solana_system_interface::instruction::transfer(&alice.pubkey(), &attacker.pubkey(), rent);
+
+    let base = vec![
+        AccountMeta::new(swig, false),
+        AccountMeta::new(wallet, false),
+        AccountMeta::new(alice.pubkey(), true),
+    ];
+    let (accounts, compact) =
+        compact_instructions(wallet, base, vec![create_ix, steal_ix]).unwrap();
+    let payload = compact.into_bytes().unwrap();
+    let args = SignV2Args::new(0, payload.len() as u16);
+    let ix = Instruction {
+        program_id: program_id(),
+        accounts,
+        data: [args.into_bytes().unwrap(), &payload, &[2]].concat(),
+    };
+
+    let before = context.svm.get_account(&alice.pubkey()).unwrap().lamports;
+    let message = v0::Message::try_compile(
+        &context.default_payer.pubkey(),
+        &[ix],
+        &[],
+        context.svm.latest_blockhash(),
+    )
+    .unwrap();
+    let tx = VersionedTransaction::try_new(
+        VersionedMessage::V0(message),
+        &[&context.default_payer, &alice, &created],
+    )
+    .unwrap();
+    let err = context.svm.send_transaction(tx).unwrap_err();
+    assert_eq!(err.err, isolation_error());
+    assert_eq!(
+        context.svm.get_account(&alice.pubkey()).unwrap().lamports,
+        before
+    );
+}
+
+#[test]
+fn sign_v2_allows_composable_multi_account_creation_paid_by_alice() {
+    let mut context = setup_test_context().unwrap();
+    let alice = Keypair::new();
+    let created_a = Keypair::new();
+    let created_b = Keypair::new();
+    let (swig, _) = create_swig_ed25519(&mut context, &alice, rand::random()).unwrap();
+    context
+        .svm
+        .airdrop(&alice.pubkey(), 10_000_000_000)
+        .unwrap();
+    let wallet =
+        Pubkey::find_program_address(&swig_wallet_address_seeds(swig.as_ref()), &program_id()).0;
+
+    // Two 10 KiB accounts (~0.144 SOL combined) genuinely funded by Alice in their
+    // respective CPIs remain allowed for composability.
+    let space = 10_240usize;
+    let rent = context.svm.minimum_balance_for_rent_exemption(space);
+    let program_owner = Pubkey::new_unique();
+    let inner_a = solana_system_interface::instruction::create_account(
+        &alice.pubkey(),
+        &created_a.pubkey(),
+        rent,
+        space as u64,
+        &program_owner,
+    );
+    let inner_b = solana_system_interface::instruction::create_account(
+        &alice.pubkey(),
+        &created_b.pubkey(),
+        rent,
+        space as u64,
+        &program_owner,
+    );
+
+    let base = vec![
+        AccountMeta::new(swig, false),
+        AccountMeta::new(wallet, false),
+        AccountMeta::new(alice.pubkey(), true),
+    ];
+    let (accounts, compact) = compact_instructions(wallet, base, vec![inner_a, inner_b]).unwrap();
+    let payload = compact.into_bytes().unwrap();
+    let args = SignV2Args::new(0, payload.len() as u16);
+    let ix = Instruction {
+        program_id: program_id(),
+        accounts,
+        data: [args.into_bytes().unwrap(), &payload, &[2]].concat(),
+    };
+
+    let before = context.svm.get_account(&alice.pubkey()).unwrap().lamports;
+    let message = v0::Message::try_compile(
+        &context.default_payer.pubkey(),
+        &[ix],
+        &[],
+        context.svm.latest_blockhash(),
+    )
+    .unwrap();
+    let tx = VersionedTransaction::try_new(
+        VersionedMessage::V0(message),
+        &[&context.default_payer, &alice, &created_a, &created_b],
+    )
+    .unwrap();
+    context
+        .svm
+        .send_transaction(tx)
+        .expect("composable multi-account creation genuinely paid by Alice should succeed");
+    assert_eq!(
+        before - context.svm.get_account(&alice.pubkey()).unwrap().lamports,
+        rent * 2
+    );
+}

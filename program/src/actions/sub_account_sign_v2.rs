@@ -282,6 +282,7 @@ pub fn sub_account_sign_v2(
                 instruction.execute(&[signer.into()])?;
             }
             assert_system_account_invariants(ctx.accounts.sub_account)?;
+            isolation.after_cpi()?;
         } else {
             return Err(SwigError::InstructionExecutionError.into());
         }

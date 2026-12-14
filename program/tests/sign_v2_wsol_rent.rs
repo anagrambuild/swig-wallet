@@ -513,13 +513,10 @@ fn dual_reserve_case(
             .iter()
             .filter(|line| **line == token_success)
             .count(),
-        if matches!(
-            personal_action,
-            PersonalWsolAction::Approve | PersonalWsolAction::SetCloseAuthority
-        ) {
-            4
-        } else {
-            3
+        match personal_action {
+            PersonalWsolAction::Fund(_) => 0,
+            PersonalWsolAction::Approve | PersonalWsolAction::SetCloseAuthority => 4,
+            PersonalWsolAction::None => 3,
         },
         "both SyncNative calls and Transfer must succeed before verification: {:?}",
         metadata.logs
