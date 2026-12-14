@@ -414,7 +414,7 @@ fn execute_sign_v2(
         && RoleMut::get_action_mut::<ProgramCurated>(role.actions, &[])?.is_some();
     // Charge encoded transfer amounts before the config integrity snapshot.
     // Each CPI's actual debit is checked separately against its own transfer.
-    let destination_limits = preflight_destination_limits(
+    let mut destination_limits = preflight_destination_limits(
         role.actions,
         slot,
         sign_v2.instruction_payload,
@@ -422,6 +422,10 @@ fn execute_sign_v2(
         ctx.accounts.swig_wallet_address.key(),
         account_classifiers,
     )?;
+    // Newly created wallet token accounts are promoted mid-batch; defer mutating
+    // `role.actions` for their destination limits until after the config snapshot
+    // at index 0 is verified.
+    let mut promoted_destination_limits = [0u64; DESTINATION_LIMIT_WORD_COUNT];
     // Snapshot hashes are the pre-CPI integrity baseline for writable accounts.
     // SignV2 permits specific balance fields to change, then verifies the rest
     // of each protected account is unchanged after CPI execution.
@@ -805,10 +809,13 @@ fn execute_sign_v2(
                                     account,
                                     ctx.accounts.swig.key(),
                                     ctx.accounts.swig_wallet_address.key(),
+                                    role.actions,
                                     classifier,
                                     account_snapshots,
                                     &mut token_fee_offsets,
                                     &mut uninitialized_token_candidates,
+                                    &mut destination_limits,
+                                    &mut promoted_destination_limits,
                                 )?;
                             }
                             continue;
@@ -937,6 +944,20 @@ fn execute_sign_v2(
 
                     mint
                 };
+
+                if account_has_destination_limit(&promoted_destination_limits, index)
+                    && !all_accounts[..index].contains(account_info)
+                {
+                    charge_promoted_token_destination_limits(
+                        actions,
+                        slot,
+                        sign_v2.instruction_payload,
+                        all_accounts,
+                        ctx.accounts.swig_wallet_address.key(),
+                        account_info.key(),
+                        mint,
+                    )?;
+                }
 
                 let total_token_spent = *spent;
                 if total_token_spent == 0 {
@@ -1083,10 +1104,13 @@ fn check_and_promote_created_token_account(
     account: &AccountInfo,
     config_key: &Pubkey,
     wallet_key: &Pubkey,
+    actions: &[u8],
     classifier: &mut AccountClassification,
     account_snapshots: &mut [MaybeUninit<[u8; 32]>; MAX_ACCOUNT_SNAPSHOTS],
     token_fee_offsets: &mut [MaybeUninit<Option<u16>>; MAX_ACCOUNT_SNAPSHOTS],
     uninitialized_token_candidates: &mut [u64; DESTINATION_LIMIT_WORD_COUNT],
+    destination_limits: &mut [u64; DESTINATION_LIMIT_WORD_COUNT],
+    promoted_destination_limits: &mut [u64; DESTINATION_LIMIT_WORD_COUNT],
 ) -> ProgramResult {
     let data = unsafe { account.borrow_data_unchecked() };
     if data.len() < TOKEN_ACCOUNT_BASE_DATA_LEN {
@@ -1163,6 +1187,10 @@ fn check_and_promote_created_token_account(
             lamports,
             spent: 0,
         };
+        if has_token_destination_limits(actions, &mint)? {
+            destination_limits[word_idx] |= bit_mask;
+            promoted_destination_limits[word_idx] |= bit_mask;
+        }
         if let Some(word) = uninitialized_token_candidates.get_mut(word_idx) {
             *word &= !bit_mask;
         }
@@ -1192,6 +1220,53 @@ fn check_and_promote_created_token_account(
     }
 
     Ok(())
+}
+
+/// Charges token destination limits for a wallet token account promoted mid-batch.
+/// Mirrors `preflight_destination_limits` for `SwigTokenAccount`, running after the
+/// config snapshot at index 0 has been verified.
+#[inline(never)]
+fn charge_promoted_token_destination_limits(
+    actions: &mut [u8],
+    slot: u64,
+    instruction_payload: &[u8],
+    all_accounts: &[AccountInfo],
+    signer: &Pubkey,
+    source_key: &Pubkey,
+    mint: &[u8],
+) -> ProgramResult {
+    process_token_destinations(
+        instruction_payload,
+        source_key,
+        all_accounts,
+        signer,
+        |destination, amount| {
+            let mut combined_key = [0u8; 64];
+            combined_key[..32].copy_from_slice(mint);
+            combined_key[32..].copy_from_slice(destination.as_ref());
+            let mut matched = false;
+
+            if let Some(action) =
+                RoleMut::get_action_mut::<TokenRecurringDestinationLimit>(actions, &combined_key)?
+            {
+                action.run(amount, slot)?;
+                matched = true;
+            }
+
+            if let Some(action) =
+                RoleMut::get_action_mut::<TokenDestinationLimit>(actions, &combined_key)?
+            {
+                action.run(amount)?;
+                matched = true;
+            }
+
+            if matched {
+                Ok(())
+            } else {
+                Err(SwigAuthenticateError::PermissionDeniedMissingPermission.into())
+            }
+        },
+    )
 }
 
 /// Inspects an unclassified writable account that is now owned by the Stake

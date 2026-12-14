@@ -18,10 +18,13 @@ use swig_interface::{
     compact_instructions, AddAuthorityInstruction, AuthorityConfig, ClientAction,
 };
 use swig_state::{
-    action::{program::Program, program_curated::ProgramCurated, token_limit::TokenLimit},
+    action::{
+        program::Program, program_curated::ProgramCurated, sol_limit::SolLimit,
+        token_destination_limit::TokenDestinationLimit, token_limit::TokenLimit,
+    },
     authority::AuthorityType,
-    swig::swig_wallet_address_seeds,
-    IntoBytes,
+    swig::{swig_wallet_address_seeds, SwigWithRoles},
+    IntoBytes, SwigAuthenticateError,
 };
 
 const ATA_PROGRAM_ID: Pubkey = solana_sdk::pubkey!("ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL");
@@ -469,10 +472,15 @@ fn limited_role_cannot_bypass_token_limit_or_close_permission_on_newly_created_w
         ),
     )
     .unwrap_err();
-    assert!(matches!(
+    assert_eq!(
         err,
-        TransactionError::InstructionError(0, InstructionError::Custom(_))
-    ));
+        TransactionError::InstructionError(
+            0,
+            InstructionError::Custom(
+                SwigAuthenticateError::PermissionDeniedInsufficientBalance as u32
+            )
+        )
+    );
 
     // 2. Create wallet ATA and close it without CloseSwigAuthority must fail.
     let close =
@@ -483,10 +491,15 @@ fn limited_role_cannot_bypass_token_limit_or_close_permission_on_newly_created_w
         sign_v2(swig, wallet, agent.pubkey(), 1, vec![create_ata, close]),
     )
     .unwrap_err();
-    assert!(matches!(
+    assert_eq!(
         err,
-        TransactionError::InstructionError(0, InstructionError::Custom(_))
-    ));
+        TransactionError::InstructionError(
+            0,
+            InstructionError::Custom(
+                SwigAuthenticateError::PermissionDeniedMissingPermission as u32
+            )
+        )
+    );
 }
 
 #[test]
@@ -654,6 +667,241 @@ fn limited_role_cannot_create_stake_account_with_mismatched_staker() {
         TransactionError::InstructionError(
             0,
             InstructionError::Custom(SwigError::AccountDataModifiedUnexpectedly as u32)
+        )
+    );
+}
+
+#[test]
+fn limited_role_can_pay_approved_destination_from_newly_created_wsol_source_ata() {
+    use solana_program::program_pack::Pack;
+    use spl_token::state::Account as TokenAccount;
+
+    let mut context = setup_test_context().unwrap();
+    let payer = context.default_payer.insecure_clone();
+    let root = Keypair::new();
+    let agent = Keypair::new();
+    let recipient = Keypair::new();
+    let other = Keypair::new();
+    context
+        .svm
+        .airdrop(&agent.pubkey(), 10_000_000_000)
+        .unwrap();
+
+    let (swig, _) = create_swig_ed25519(&mut context, &root, rand::random()).unwrap();
+    let wallet =
+        Pubkey::find_program_address(&swig_wallet_address_seeds(swig.as_ref()), &program_id()).0;
+    context.svm.airdrop(&wallet, 10_000_000_000).unwrap();
+
+    let wsol_mint = spl_token::native_mint::ID;
+    let mut mint_data = vec![0u8; spl_token::state::Mint::LEN];
+    spl_token::state::Mint {
+        decimals: 9,
+        is_initialized: true,
+        ..Default::default()
+    }
+    .pack_into_slice(&mut mint_data);
+    context
+        .svm
+        .set_account(
+            wsol_mint,
+            solana_sdk::account::Account {
+                lamports: context
+                    .svm
+                    .minimum_balance_for_rent_exemption(spl_token::state::Mint::LEN),
+                data: mint_data,
+                owner: spl_token::ID,
+                executable: false,
+                rent_epoch: 0,
+            },
+        )
+        .unwrap();
+    let recipient_ata = CreateAssociatedTokenAccount::new(&mut context.svm, &payer, &wsol_mint)
+        .owner(&recipient.pubkey())
+        .send()
+        .unwrap();
+    let other_ata = CreateAssociatedTokenAccount::new(&mut context.svm, &payer, &wsol_mint)
+        .owner(&other.pubkey())
+        .send()
+        .unwrap();
+
+    // Role 1: SOL limit for wrapping + destination-only 100-unit WSOL allowance to
+    // `recipient_ata`, with no general TokenLimit.
+    let add = AddAuthorityInstruction::new_with_ed25519_authority(
+        swig,
+        payer.pubkey(),
+        root.pubkey(),
+        0,
+        AuthorityConfig {
+            authority_type: AuthorityType::Ed25519,
+            authority: agent.pubkey().as_ref(),
+        },
+        vec![
+            ClientAction::ProgramCurated(ProgramCurated::new()),
+            ClientAction::Program(Program {
+                program_id: ATA_PROGRAM_ID.to_bytes(),
+            }),
+            ClientAction::SolLimit(SolLimit { amount: 1_000_000 }),
+            ClientAction::TokenDestinationLimit(TokenDestinationLimit {
+                token_mint: wsol_mint.to_bytes(),
+                amount: 100,
+                destination: recipient_ata.to_bytes(),
+            }),
+        ],
+    )
+    .unwrap();
+    send(&mut context, &[&payer, &root], add).unwrap();
+
+    let wallet_wsol_ata = Pubkey::find_program_address(
+        &[wallet.as_ref(), spl_token::ID.as_ref(), wsol_mint.as_ref()],
+        &ATA_PROGRAM_ID,
+    )
+    .0;
+    let create_ata = create_ata_ix(
+        agent.pubkey(),
+        wallet_wsol_ata,
+        wallet,
+        wsol_mint,
+        spl_token::ID,
+    );
+    let wrap_sol = solana_system_interface::instruction::transfer(&wallet, &wallet_wsol_ata, 100);
+    let sync = tk::sync_native(&spl_token::ID, &wallet_wsol_ata).unwrap();
+
+    // 1. Sending to an unapproved destination from the newly created source must fail.
+    let pay_other = tk::transfer(
+        &spl_token::ID,
+        &wallet_wsol_ata,
+        &other_ata,
+        &wallet,
+        &[],
+        50,
+    )
+    .unwrap();
+    let err = send(
+        &mut context,
+        &[&agent],
+        sign_v2(
+            swig,
+            wallet,
+            agent.pubkey(),
+            1,
+            vec![
+                create_ata.clone(),
+                wrap_sol.clone(),
+                sync.clone(),
+                pay_other,
+            ],
+        ),
+    )
+    .unwrap_err();
+    assert_eq!(
+        err,
+        TransactionError::InstructionError(
+            0,
+            InstructionError::Custom(
+                SwigAuthenticateError::PermissionDeniedMissingPermission as u32
+            )
+        )
+    );
+
+    // 2. Sending 50 to the approved destination from the newly created source succeeds and leaves 50.
+    let pay_approved = tk::transfer(
+        &spl_token::ID,
+        &wallet_wsol_ata,
+        &recipient_ata,
+        &wallet,
+        &[],
+        50,
+    )
+    .unwrap();
+    send(
+        &mut context,
+        &[&agent],
+        sign_v2(
+            swig,
+            wallet,
+            agent.pubkey(),
+            1,
+            vec![create_ata, wrap_sol, sync, pay_approved],
+        ),
+    )
+    .expect("approved destination payment from newly created WSOL ATA should succeed");
+
+    let recipient_account =
+        TokenAccount::unpack(&context.svm.get_account(&recipient_ata).unwrap().data).unwrap();
+    assert_eq!(recipient_account.amount, 50);
+
+    let swig_data = context.svm.get_account(&swig).unwrap().data;
+    let swig_with_roles = SwigWithRoles::from_bytes(&swig_data).unwrap();
+    let role = swig_with_roles.get_role(1).unwrap().unwrap();
+    let mut combined_key = [0u8; 64];
+    combined_key[..32].copy_from_slice(wsol_mint.as_ref());
+    combined_key[32..].copy_from_slice(recipient_ata.as_ref());
+    let dest_limit = role
+        .get_action::<TokenDestinationLimit>(&combined_key)
+        .unwrap()
+        .expect("TokenDestinationLimit should exist");
+    assert_eq!(dest_limit.amount, 50);
+}
+
+#[test]
+fn limited_role_creating_config_owned_ata_in_sign_v2_is_rejected() {
+    let mut context = setup_test_context().unwrap();
+    let payer = context.default_payer.insecure_clone();
+    let mint_m = CreateMint::new(&mut context.svm, &payer)
+        .decimals(6)
+        .send()
+        .unwrap();
+
+    let root = Keypair::new();
+    let agent = Keypair::new();
+    context
+        .svm
+        .airdrop(&agent.pubkey(), 10_000_000_000)
+        .unwrap();
+    let (swig, _) = create_swig_ed25519(&mut context, &root, rand::random()).unwrap();
+    let wallet =
+        Pubkey::find_program_address(&swig_wallet_address_seeds(swig.as_ref()), &program_id()).0;
+
+    let add = AddAuthorityInstruction::new_with_ed25519_authority(
+        swig,
+        payer.pubkey(),
+        root.pubkey(),
+        0,
+        AuthorityConfig {
+            authority_type: AuthorityType::Ed25519,
+            authority: agent.pubkey().as_ref(),
+        },
+        vec![
+            ClientAction::ProgramCurated(ProgramCurated::new()),
+            ClientAction::Program(Program {
+                program_id: ATA_PROGRAM_ID.to_bytes(),
+            }),
+        ],
+    )
+    .unwrap();
+    send(&mut context, &[&payer, &root], add).unwrap();
+
+    let config_ata_m = Pubkey::find_program_address(
+        &[swig.as_ref(), spl_token::ID.as_ref(), mint_m.as_ref()],
+        &ATA_PROGRAM_ID,
+    )
+    .0;
+    let create_config_ata =
+        create_ata_ix(agent.pubkey(), config_ata_m, swig, mint_m, spl_token::ID);
+
+    let err = send(
+        &mut context,
+        &[&agent],
+        sign_v2(swig, wallet, agent.pubkey(), 1, vec![create_config_ata]),
+    )
+    .unwrap_err();
+    assert_eq!(
+        err,
+        TransactionError::InstructionError(
+            0,
+            InstructionError::Custom(
+                SwigAuthenticateError::PermissionDeniedTokenAccountAuthorityNotSwig as u32
+            )
         )
     );
 }
