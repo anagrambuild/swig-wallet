@@ -215,6 +215,7 @@ pub fn transfer_assets_v1(
 
     // Load and validate swig account
     let swig_account_data = unsafe { ctx.accounts.swig.borrow_mut_data_unchecked() };
+    crate::require_swig_v2(swig_account_data)?;
     // Verify the swig account has the correct discriminator
     if swig_account_data[0] != Discriminator::SwigConfigAccount as u8 {
         return Err(SwigError::InvalidSwigAccountDiscriminator.into());
@@ -222,11 +223,6 @@ pub fn transfer_assets_v1(
     let parts = Swig::split_parts_mut(swig_account_data)?;
     let swig = parts.state;
     let swig_roles = parts.roles;
-
-    // Ensure this is a migrated swig account (has wallet_bump)
-    if swig.wallet_bump == 0 {
-        return Err(SwigError::InvalidSwigCreateInstructionDataTooShort.into());
-    }
 
     // Verify swig wallet address derivation using PDA check
     check_self_pda(

@@ -223,7 +223,9 @@ impl AuthorityInfo for ProgramExecSessionAuthority {
         if duration > self.max_session_length {
             return Err(SwigAuthenticateError::InvalidSessionDuration.into());
         }
-        self.current_session_expiration = current_slot + duration;
+        self.current_session_expiration = current_slot
+            .checked_add(duration)
+            .ok_or(SwigAuthenticateError::InvalidSessionDuration)?;
         self.session_key = session_key;
         Ok(())
     }

@@ -81,7 +81,7 @@ fn classifiers(program: Pubkey) -> [AccountClassification; 6] {
         AccountClassification::SwigTokenAccount {
             mint: MINT,
             balance: 1_000,
-            native_reserve: None,
+            lamports: swig_state::TokenLamports::Untracked,
             spent: 0,
         }
     };
@@ -289,7 +289,7 @@ fn self_transfers_consume_destination_quota_but_cannot_cover_another_cpi() {
                                 data.extend_from_slice(&SYSTEM_PROGRAM_ID);
                                 data
                             } else {
-                                vec![26, 1, 100, 0, 0, 0, 0, 0, 0, 0, 6, 1, 0, 0, 0, 0, 0, 0, 0]
+                                vec![26, 2]
                             },
                         };
                         let data = payload(vec![
@@ -852,4 +852,97 @@ fn unrecognized_or_truncated_instructions_never_authorize_a_debit() {
             assert!(token_transfer(&instruction, &EDWARD).is_none());
         });
     }
+}
+
+#[test]
+fn checked_with_fee_uses_the_gross_amount_for_token_2022() {
+    let mut data = vec![26, 1];
+    data.extend_from_slice(&100u64.to_le_bytes());
+    data.push(6);
+    data.extend_from_slice(&3u64.to_le_bytes());
+    assert_eq!(
+        token_transfer_amount(&SPL_TOKEN_2022_ID, &data),
+        Some((2, 100))
+    );
+    assert_eq!(token_transfer_amount(&SPL_TOKEN_ID, &data), None);
+    assert_eq!(token_transfer_amount(&SPL_TOKEN_2022_ID, &data[..11]), None);
+}
+
+#[test]
+fn checked_with_fee_enforces_destination_and_gross_debit_budget() {
+    with_accounts(
+        &[CONFIG, EDWARD, ALICE, BOB, MINT, SPL_TOKEN_2022_ID],
+        |accounts| {
+            for (destination, limit, succeeds) in [(2, 100, true), (2, 99, false), (3, 100, false)]
+            {
+                let limit = TokenDestinationLimit {
+                    token_mint: MINT,
+                    destination: ALICE,
+                    amount: limit,
+                };
+                let mut transfer = transfer(SPL_TOKEN_2022_ID, true, 1, destination, 100);
+                transfer.data = vec![26, 1];
+                transfer.data.extend_from_slice(&100u64.to_le_bytes());
+                transfer.data.push(6);
+                transfer.data.extend_from_slice(&3u64.to_le_bytes());
+                let data = payload(vec![transfer]);
+                with_actions(
+                    &[(
+                        Permission::TokenDestinationLimit,
+                        limit.into_bytes().unwrap(),
+                    )],
+                    |actions| {
+                        let result = preflight_destination_limits(
+                            actions,
+                            0,
+                            &data,
+                            accounts,
+                            &EDWARD,
+                            &classifiers(SPL_TOKEN_2022_ID),
+                        );
+                        if succeeds {
+                            assert!(result.unwrap()[1]);
+                            assert_eq!(
+                                RoleMut::get_action_mut::<TokenDestinationLimit>(
+                                    actions,
+                                    &[MINT, ALICE].concat()
+                                )
+                                .unwrap()
+                                .unwrap()
+                                .amount,
+                                0
+                            );
+                            let mut iter = InstructionIterator::new(accounts, &data, &EDWARD, &[])
+                                .ok()
+                                .unwrap();
+                            let instruction = iter.next().unwrap().ok().unwrap();
+                            assert_eq!(
+                                require_destination_debit(
+                                    token_transfer(&instruction, &EDWARD),
+                                    &EDWARD,
+                                    100
+                                ),
+                                Ok(())
+                            );
+                            assert!(require_destination_debit(
+                                token_transfer(&instruction, &EDWARD),
+                                &EDWARD,
+                                101
+                            )
+                            .is_err());
+                        } else {
+                            assert_eq!(
+                                result.unwrap_err(),
+                                if destination == 2 {
+                                    SwigAuthenticateError::PermissionDeniedTokenDestinationLimitExceeded.into()
+                                } else {
+                                    SwigAuthenticateError::PermissionDeniedMissingPermission.into()
+                                }
+                            );
+                        }
+                    },
+                );
+            }
+        },
+    );
 }

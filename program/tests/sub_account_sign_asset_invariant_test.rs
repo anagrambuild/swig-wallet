@@ -88,7 +88,11 @@ fn send(
     context.svm.send_transaction(tx)
 }
 
-fn add_role(context: &mut SwigTestContext, action: ClientAction) -> (Pubkey, Keypair, [u8; 32]) {
+fn add_role(
+    context: &mut SwigTestContext,
+    action: ClientAction,
+    claimer: Option<Pubkey>,
+) -> (Pubkey, Keypair, [u8; 32]) {
     let root = Keypair::new();
     let authority = Keypair::new();
     context.svm.airdrop(&root.pubkey(), 10_000_000_000).unwrap();
@@ -98,6 +102,9 @@ fn add_role(context: &mut SwigTestContext, action: ClientAction) -> (Pubkey, Key
         .unwrap();
     let id = rand::random::<[u8; 32]>();
     let (swig, _) = create_swig_ed25519(context, &root, id).unwrap();
+    if let Some(key) = claimer {
+        set_rent_claimer_with_ed25519(context, &swig, &root, 0, key).unwrap();
+    }
     add_authority_with_ed25519_root(
         context,
         &swig,
@@ -113,10 +120,11 @@ fn add_role(context: &mut SwigTestContext, action: ClientAction) -> (Pubkey, Key
 }
 
 /// Swig with a role holding only V1 `SubAccount` and an enabled, funded child.
-fn setup_v1(context: &mut SwigTestContext) -> (Child, Keypair) {
+fn setup_v1(context: &mut SwigTestContext, claimer: Option<Pubkey>) -> (Child, Keypair) {
     let (swig, authority, id) = add_role(
         context,
         ClientAction::SubAccount(SubAccount::new_for_creation()),
+        claimer,
     );
     let asset = create_sub_account(context, &swig, &authority, ROLE_ID, id).unwrap();
     context.svm.airdrop(&asset, ASSET_FUNDING).unwrap();
@@ -125,10 +133,11 @@ fn setup_v1(context: &mut SwigTestContext) -> (Child, Keypair) {
 
 /// Swig with a creator role that is auto-granted scoped `SubAccountV2Sign`
 /// on the enabled, funded child it creates.
-fn setup_v2(context: &mut SwigTestContext) -> (Child, Keypair) {
+fn setup_v2(context: &mut SwigTestContext, claimer: Option<Pubkey>) -> (Child, Keypair) {
     let (swig, authority, _) = add_role(
         context,
         ClientAction::SubAccountV2Create(SubAccountV2Create),
+        claimer,
     );
     let id_le = 0u32.to_le_bytes();
     let (state, _) = Pubkey::find_program_address(
@@ -160,7 +169,7 @@ fn assert_rejected_unchanged(
     child: &Child,
     authority: &Keypair,
     inner: Vec<Instruction>,
-    expected: Option<u32>,
+    expected: InstructionError,
 ) {
     let asset = child.asset();
     let before = context.svm.get_account(&asset).unwrap();
@@ -171,12 +180,7 @@ fn assert_rejected_unchanged(
     let err = result
         .expect_err("asset owner/shape change must be rejected")
         .err;
-    if let Some(code) = expected {
-        assert_eq!(
-            err,
-            TransactionError::InstructionError(0, InstructionError::Custom(code))
-        );
-    }
+    assert_eq!(err, TransactionError::InstructionError(0, expected));
 
     let after = context.svm.get_account(&asset).unwrap();
     assert_eq!(after.owner, before.owner, "owner change must roll back");
@@ -202,16 +206,16 @@ fn assert_transfer_still_works(context: &mut SwigTestContext, child: &Child, aut
     assert!(after.data.is_empty());
 }
 
-fn invariant_error() -> Option<u32> {
-    Some(SwigError::WalletAddressInvariantViolation as u32)
+fn invariant_error() -> InstructionError {
+    InstructionError::Custom(SwigError::WalletAddressInvariantViolation as u32)
 }
 
-fn run_cases(setup: fn(&mut SwigTestContext) -> (Child, Keypair)) {
+fn run_cases(setup: fn(&mut SwigTestContext, Option<Pubkey>) -> (Child, Keypair)) {
     let attacker_program = Pubkey::new_unique();
 
     // Direct Assign to an attacker-owned program.
     let mut context = setup_test_context().unwrap();
-    let (child, authority) = setup(&mut context);
+    let (child, authority) = setup(&mut context, None);
     let asset = child.asset();
     let assign = solana_system_interface::instruction::assign(&asset, &attacker_program);
     assert_rejected_unchanged(
@@ -244,14 +248,13 @@ fn run_cases(setup: fn(&mut SwigTestContext) -> (Child, Keypair)) {
         invariant_error(),
     );
 
-    // Assign then transfer: the System program already refuses to debit a
-    // reassigned account, so only require failure and an unchanged asset.
+    // Reject the owner change before executing the following transfer.
     assert_rejected_unchanged(
         &mut context,
         &child,
         &authority,
         vec![assign, transfer],
-        None,
+        invariant_error(),
     );
 
     assert_transfer_still_works(&mut context, &child, &authority);
@@ -265,4 +268,65 @@ fn test_sub_account_sign_v1_preserves_system_owned_asset() {
 #[test_log::test]
 fn test_sub_account_sign_v2_preserves_system_owned_asset() {
     run_cases(setup_v2);
+}
+
+#[test]
+fn configured_rent_recipient_receives_refund_from_both_child_versions() {
+    use litesvm_token::spl_token::{
+        self,
+        state::{Account as TokenAccount, AccountState},
+    };
+    use solana_sdk::{account::Account, program_pack::Pack};
+
+    for setup in [setup_v1, setup_v2] {
+        let mut context = setup_test_context().unwrap();
+        let recipient = Pubkey::new_unique();
+        context.svm.airdrop(&recipient, 2_000_000).unwrap();
+        let (child, authority) = setup(&mut context, Some(recipient));
+        let mut data = vec![0; TokenAccount::LEN];
+        TokenAccount::pack(
+            TokenAccount {
+                mint: Pubkey::new_unique(),
+                owner: child.asset(),
+                state: AccountState::Initialized,
+                ..TokenAccount::default()
+            },
+            &mut data,
+        )
+        .unwrap();
+        let rent = context.svm.minimum_balance_for_rent_exemption(data.len());
+        let source = Pubkey::new_unique();
+        context
+            .svm
+            .set_account(
+                source,
+                Account {
+                    data,
+                    owner: spl_token::ID,
+                    lamports: rent,
+                    executable: false,
+                    rent_epoch: 0,
+                },
+            )
+            .unwrap();
+        let before = context.svm.get_account(&recipient).unwrap().lamports;
+        let close = spl_token::instruction::close_account(
+            &spl_token::ID,
+            &source,
+            &recipient,
+            &child.asset(),
+            &[],
+        )
+        .unwrap();
+        send(
+            &mut context,
+            &authority,
+            child.sign_ix(&authority, vec![close]),
+        )
+        .unwrap();
+        assert_eq!(
+            context.svm.get_account(&recipient).unwrap().lamports - before,
+            rent
+        );
+    }
 }

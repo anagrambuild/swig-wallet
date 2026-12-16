@@ -348,7 +348,9 @@ impl AuthorityInfo for Secp256r1SessionAuthority {
         if duration > self.max_session_age {
             return Err(SwigAuthenticateError::InvalidSessionDuration.into());
         }
-        self.current_session_expiration = current_slot + duration;
+        self.current_session_expiration = current_slot
+            .checked_add(duration)
+            .ok_or(SwigAuthenticateError::InvalidSessionDuration)?;
         self.session_key = session_key;
         Ok(())
     }

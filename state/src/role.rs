@@ -46,6 +46,27 @@ pub struct Role<'a> {
     pub actions: &'a [u8],
 }
 
+/// Reads a stored action and verifies that its boundary is the next header.
+fn action_at(
+    actions: &[u8],
+    cursor: usize,
+) -> Result<(&Action, core::ops::Range<usize>), ProgramError> {
+    let start = cursor
+        .checked_add(Action::LEN)
+        .ok_or(ProgramError::InvalidAccountData)?;
+    let header = actions
+        .get(cursor..start)
+        .ok_or(ProgramError::InvalidAccountData)?;
+    let action = unsafe { Action::load_unchecked(header)? };
+    let end = start
+        .checked_add(usize::from(action.length()))
+        .ok_or(ProgramError::InvalidAccountData)?;
+    if end != action.boundary() as usize || end > actions.len() {
+        return Err(ProgramError::InvalidAccountData);
+    }
+    Ok((action, start..end))
+}
+
 impl<'a> Role<'a> {
     /// Retrieves a specific action from the role's action list.
     ///
@@ -60,20 +81,18 @@ impl<'a> Role<'a> {
             return Err(ProgramError::InvalidAccountData);
         }
         while cursor < self.actions.len() {
-            let action = unsafe {
-                Action::load_unchecked(self.actions.get_unchecked(cursor..cursor + Action::LEN))?
-            };
-            cursor += Action::LEN;
+            let (action, data) = action_at(self.actions, cursor)?;
             if action.permission()? == A::TYPE {
-                let action_obj = unsafe {
-                    A::load_unchecked(self.actions.get_unchecked(cursor..cursor + A::LEN))?
-                };
+                if data.len() != A::LEN {
+                    return Err(ProgramError::InvalidAccountData);
+                }
+                let action_obj = unsafe { A::load_unchecked(&self.actions[data.clone()])? };
                 if !A::REPEATABLE || action_obj.match_data(match_data) {
                     return Ok(Some(action_obj));
                 }
             }
 
-            cursor = action.boundary() as usize;
+            cursor = data.end;
         }
         Ok(None)
     }
@@ -83,11 +102,9 @@ impl<'a> Role<'a> {
         let mut actions = Vec::new();
         let mut cursor = 0;
         while cursor < self.actions.len() {
-            let action = unsafe {
-                Action::load_unchecked(self.actions.get_unchecked(cursor..cursor + Action::LEN))?
-            };
+            let (action, data) = action_at(self.actions, cursor)?;
             actions.push(action);
-            cursor = action.boundary() as usize;
+            cursor = data.end;
         }
         Ok(actions)
     }
@@ -105,17 +122,15 @@ impl<'a> Role<'a> {
             return Err(ProgramError::InvalidAccountData);
         }
         while cursor < self.actions.len() {
-            let action = unsafe {
-                Action::load_unchecked(self.actions.get_unchecked(cursor..cursor + Action::LEN))?
-            };
-            cursor += Action::LEN;
+            let (action, data) = action_at(self.actions, cursor)?;
             if action.permission()? == A::TYPE {
-                let action_obj = unsafe {
-                    A::load_unchecked(self.actions.get_unchecked(cursor..cursor + A::LEN))?
-                };
+                if data.len() != A::LEN {
+                    return Err(ProgramError::InvalidAccountData);
+                }
+                let action_obj = unsafe { A::load_unchecked(&self.actions[data.clone()])? };
                 actions.push(action_obj);
             }
-            cursor = action.boundary() as usize;
+            cursor = data.end;
         }
         Ok(actions)
     }
@@ -153,19 +168,17 @@ impl<'a> RoleMut<'a> {
             return Err(ProgramError::InvalidAccountData);
         }
         while cursor < self.actions.len() {
-            let action = unsafe {
-                Action::load_unchecked(self.actions.get_unchecked(cursor..cursor + Action::LEN))?
-            };
-            cursor += Action::LEN;
+            let (action, data) = action_at(self.actions, cursor)?;
             if action.permission()? == A::TYPE {
-                let action_obj = unsafe {
-                    A::load_unchecked(self.actions.get_unchecked(cursor..cursor + A::LEN))?
-                };
+                if data.len() != A::LEN {
+                    return Err(ProgramError::InvalidAccountData);
+                }
+                let action_obj = unsafe { A::load_unchecked(&self.actions[data.clone()])? };
                 if !A::REPEATABLE || action_obj.match_data(match_data) {
                     return Ok(Some(action_obj));
                 }
             }
-            cursor = action.boundary() as usize;
+            cursor = data.end;
         }
         Ok(None)
     }
@@ -182,22 +195,18 @@ impl<'a> RoleMut<'a> {
         let mut found_offset = None;
         {
             while cursor < end_pos {
-                let action = unsafe {
-                    Action::load_unchecked(
-                        actions_data.get_unchecked(cursor..cursor + Action::LEN),
-                    )?
-                };
-                cursor += Action::LEN;
+                let (action, data) = action_at(actions_data, cursor)?;
                 if action.permission()? == A::TYPE {
-                    let action_obj = unsafe {
-                        A::load_unchecked(actions_data.get_unchecked(cursor..cursor + A::LEN))?
-                    };
+                    if data.len() != A::LEN {
+                        return Err(ProgramError::InvalidAccountData);
+                    }
+                    let action_obj = unsafe { A::load_unchecked(&actions_data[data.clone()])? };
                     if !A::REPEATABLE || action_obj.match_data(match_data) {
-                        found_offset = Some(cursor);
+                        found_offset = Some(data.start);
                         break;
                     }
                 }
-                cursor = action.boundary() as usize;
+                cursor = data.end;
             }
         }
         if let Some(offset) = found_offset {

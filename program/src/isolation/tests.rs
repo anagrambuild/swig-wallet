@@ -14,7 +14,10 @@ use std::mem::MaybeUninit;
 
 // Build ordinary account states using the pinned loader layout. The backing
 // storage outlives every AccountInfo and preserves its required alignment.
-fn with_accounts(states: &[(Pubkey, Account, bool)], check: impl FnOnce(&[AccountInfo])) {
+pub(crate) fn with_accounts(
+    states: &[(Pubkey, Account, bool)],
+    check: impl FnOnce(&[AccountInfo]),
+) {
     let mut backing = vec![0u64; states.len() * 2_000 + 16];
     let bytes = unsafe {
         core::slice::from_raw_parts_mut(backing.as_mut_ptr().cast::<u8>(), backing.len() * 8)
@@ -41,7 +44,7 @@ fn with_accounts(states: &[(Pubkey, Account, bool)], check: impl FnOnce(&[Accoun
     check(accounts);
 }
 
-fn account(owner: [u8; 32], data: Vec<u8>) -> Account {
+pub(crate) fn account(owner: [u8; 32], data: Vec<u8>) -> Account {
     Account {
         lamports: 10_000_000,
         data,

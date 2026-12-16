@@ -1,3 +1,4 @@
+use crate::signer::ReleaseSigner;
 use std::{fs, path::Path, time::Duration};
 
 use anyhow::{anyhow, ensure, Context, Result};
@@ -8,7 +9,7 @@ use solana_sdk::{
     instruction::Instruction,
     message::Message,
     pubkey::Pubkey,
-    signature::{Keypair, Signature, Signer},
+    signature::{Signature, Signer},
     transaction::Transaction,
 };
 use solana_system_interface::MAX_PERMITTED_DATA_LENGTH;
@@ -55,7 +56,7 @@ pub(crate) enum ProgramTransaction {
 
 pub(crate) async fn send_and_confirm(
     rpc: &RpcClient,
-    authority: &Keypair,
+    authority: &ReleaseSigner,
     instruction: Instruction,
     operation: ProgramTransaction,
     output_dir: &Path,

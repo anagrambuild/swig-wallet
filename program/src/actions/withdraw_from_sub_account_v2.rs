@@ -105,7 +105,7 @@ pub fn withdraw_from_sub_account_v2(
 
     let withdraw = WithdrawFromSubAccountV2::from_instruction_bytes(data)?;
 
-    let swig_address = {
+    let (swig_address, reserve_rent) = {
         let swig_account_data = unsafe { ctx.accounts.swig.borrow_mut_data_unchecked() };
         if swig_account_data[0] != Discriminator::SwigConfigAccount as u8 {
             return Err(SwigError::InvalidSwigAccountDiscriminator.into());
@@ -146,7 +146,10 @@ pub fn withdraw_from_sub_account_v2(
             Permission::SubAccountV2Withdraw,
             withdraw.args.subacc_id,
         )?;
-        swig_address
+        (
+            swig_address,
+            swig_state::tail::rent_claimer::read_strict(parts.tail)?.is_some(),
+        )
     };
 
     // Validate the state account and bind the asset account.
@@ -249,7 +252,13 @@ pub fn withdraw_from_sub_account_v2(
         };
         token_transfer.invoke_signed(&[signer.into()])?;
     } else if all_accounts.len() == NAMED_ACCOUNTS {
-        if amount > ctx.accounts.sub_account.lamports() {
+        let reserve = if reserve_rent {
+            use pinocchio::sysvars::{rent::Rent, Sysvar};
+            crate::util::rent::minimum_balance(&Rent::get()?, ctx.accounts.sub_account.data_len())
+        } else {
+            0
+        };
+        if amount > ctx.accounts.sub_account.lamports().saturating_sub(reserve) {
             return Err(SwigAuthenticateError::PermissionDeniedInsufficientBalance.into());
         }
         pinocchio_system::instructions::Transfer {

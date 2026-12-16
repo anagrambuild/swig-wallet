@@ -106,15 +106,20 @@ fn scope(target: Pubkey, start: u64, end: u64) -> ClientAction {
 
 #[test]
 fn program_scope_uses_acting_role_before_and_after_cpi() {
-    program_scope_role_cases(false);
+    program_scope_role_cases(false, false);
 }
 
 #[test]
 fn program_scope_signed_target_uses_acting_role_before_and_after_cpi() {
-    program_scope_role_cases(true);
+    program_scope_role_cases(true, false);
 }
 
-fn program_scope_role_cases(target_signs: bool) {
+#[test]
+fn duplicate_account_metas_charge_program_scope_spending_once() {
+    program_scope_role_cases(false, true);
+}
+
+fn program_scope_role_cases(target_signs: bool, duplicate: bool) {
     // Earlier roles can have zero, larger, or unrelated out-of-bounds fields.
     for (earlier_value, earlier_start) in [(0u64, 0), (200, 0), (0, 24)] {
         for after in [0u64, 89, 90, 100, 110] {
@@ -188,8 +193,11 @@ fn program_scope_role_cases(target_signs: bool) {
                 accounts: vec![AccountMeta::new(target, target_signs)],
                 data,
             };
-            let ix =
+            let mut ix =
                 SignV2Instruction::new_ed25519(swig, wallet, acting.pubkey(), inner, 2).unwrap();
+            if duplicate {
+                ix.accounts.push(AccountMeta::new(target, false));
+            }
             let result = send_with_extra_signers(&mut context, ix, &acting, &extra_signers);
             if after < 90 {
                 assert_error(

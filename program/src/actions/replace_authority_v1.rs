@@ -251,6 +251,8 @@ fn replace_target_signer(
                 return Err(SwigError::ReplaceAuthorityInvalidSignerLength.into());
             }
 
+            // The incoming key may already have a higher shared counter. Use it
+            // as a floor without resetting this role's replay history on rotation.
             let inherited_counter = match target_signer_type {
                 AuthorityType::Secp256k1
                 | AuthorityType::Secp256k1Session
@@ -344,7 +346,8 @@ fn replace_target_signer(
                     )?;
                     reject_same_signer(&authority.public_key, &new_signer)?;
                     authority.public_key = new_signer;
-                    authority.signature_odometer = inherited_counter;
+                    authority.signature_odometer =
+                        authority.signature_odometer.max(inherited_counter);
                 },
                 AuthorityType::Secp256k1Session => {
                     let new_signer = normalize_secp256k1_authority(new_authority)?;
@@ -365,7 +368,8 @@ fn replace_target_signer(
                     )?;
                     reject_same_signer(&authority.public_key, &new_signer)?;
                     authority.public_key = new_signer;
-                    authority.signature_odometer = inherited_counter;
+                    authority.signature_odometer =
+                        authority.signature_odometer.max(inherited_counter);
                     authority.session_key = [0; 32];
                     authority.current_session_expiration = 0;
                 },
@@ -390,7 +394,8 @@ fn replace_target_signer(
                     )?;
                     reject_same_signer(&authority.public_key, &new_signer)?;
                     authority.public_key = new_signer;
-                    authority.signature_odometer = inherited_counter;
+                    authority.signature_odometer =
+                        authority.signature_odometer.max(inherited_counter);
                 },
                 AuthorityType::Secp256r1Session => {
                     let new_signer: [u8; 33] = new_authority
@@ -413,7 +418,8 @@ fn replace_target_signer(
                     )?;
                     reject_same_signer(&authority.public_key, &new_signer)?;
                     authority.public_key = new_signer;
-                    authority.signature_odometer = inherited_counter;
+                    authority.signature_odometer =
+                        authority.signature_odometer.max(inherited_counter);
                     authority.session_key = [0; 32];
                     authority.current_session_expiration = 0;
                 },
@@ -694,54 +700,121 @@ mod tests {
 mod counter_tests {
     use super::*;
 
+    #[repr(C, align(8))]
+    struct Buffer([u8; 256]);
+
+    const SECP_TYPES: [AuthorityType; 4] = [
+        AuthorityType::Secp256k1,
+        AuthorityType::Secp256k1Session,
+        AuthorityType::Secp256r1,
+        AuthorityType::Secp256r1Session,
+    ];
+
+    fn fixture(data: &mut Buffer, kind: AuthorityType, entries: &[([u8; 33], u32)]) -> usize {
+        let len = swig_state::authority::authority_type_to_length(&kind).unwrap();
+        let role_len = Position::LEN + len;
+        for (i, (key, counter)) in entries.iter().enumerate() {
+            let at = i * role_len;
+            data.0[at..at + 2].copy_from_slice(&(kind as u16).to_le_bytes());
+            data.0[at + 2..at + 4].copy_from_slice(&(len as u16).to_le_bytes());
+            data.0[at + 8..at + 12].copy_from_slice(&(i as u32).to_le_bytes());
+            data.0[at + 12..at + 16].copy_from_slice(&((at + role_len) as u32).to_le_bytes());
+            data.0[at + 16..at + 49].copy_from_slice(key);
+            data.0[at + 52..at + 56].copy_from_slice(&counter.to_le_bytes());
+        }
+        entries.len() * role_len
+    }
+
     #[test]
-    fn replacement_inherits_the_existing_same_key_counter_for_all_secp_types() {
-        #[repr(C, align(8))]
-        struct Buffer([u8; 256]);
-        let old_key: [u8; 33] =
-            hex::decode("0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798")
-                .unwrap()
-                .try_into()
-                .unwrap();
-        let new_key: [u8; 33] =
-            hex::decode("02c6047f9441ed7d6d3045406e95c07cd85c778e4b8cef3ca7abac09b95c709ee5")
-                .unwrap()
-                .try_into()
-                .unwrap();
+    fn replacement_preserves_target_counter_and_inherits_higher_peer_counter() {
+        let old_key = [2; 33];
+        let new_key = [3; 33];
+        for kind in SECP_TYPES {
+            for (old_counter, peer_counter) in [(99u32, 31u32), (31, 99), (31, 31), (u32::MAX, 31)]
+            {
+                let mut data = Buffer([0; 256]);
+                let end = fixture(
+                    &mut data,
+                    kind,
+                    &[(old_key, old_counter), (new_key, peer_counter)],
+                );
+                let mut swig = Swig::new([1; 32], 255, 254);
+                swig.roles = 2;
+                let mut expected = data.0;
+                expected[16..49].copy_from_slice(&new_key);
+                expected[52..56].copy_from_slice(&old_counter.max(peer_counter).to_le_bytes());
+                replace_target_signer(&swig, &mut data.0[..end], &[2; 32], 1, 0, &new_key, None)
+                    .unwrap();
+                assert_eq!(
+                    data.0, expected,
+                    "{kind:?}, target={old_counter}, peer={peer_counter}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn replacement_round_trip_rejects_consumed_counter_for_all_secp_types() {
+        let key_a = [2; 33];
+        let key_b = [3; 33];
+        for kind in SECP_TYPES {
+            let mut data = Buffer([0; 256]);
+            // Counter 1 was consumed by A; no other role retains A's key.
+            let end = fixture(&mut data, kind, &[(key_a, 1)]);
+            let mut swig = Swig::new([1; 32], 255, 254);
+            swig.roles = 1;
+            let before = data.0;
+            for key in [key_b, key_a] {
+                replace_target_signer(&swig, &mut data.0[..end], &[2; 32], 1, 0, &key, None)
+                    .unwrap();
+                let role = Swig::get_mut_role(0, &mut data.0[..end]).unwrap().unwrap();
+                assert_eq!(role.authority.signature_odometer(), Some(1), "{kind:?}");
+            }
+            assert_eq!(data.0, before);
+
+            // Exercise the real authority's replay boundary. No signature or
+            // account parsing may run for an already-consumed counter.
+            let mut payload = [0u8; 77];
+            payload[..8].copy_from_slice(&50u64.to_le_bytes());
+            payload[8..12].copy_from_slice(&1u32.to_le_bytes());
+            let role = Swig::get_mut_role(0, &mut data.0[..end]).unwrap().unwrap();
+            let error = role
+                .authority
+                .authenticate(&[], &payload, &[], 50)
+                .unwrap_err();
+            let expected = match kind {
+                AuthorityType::Secp256k1 | AuthorityType::Secp256k1Session => {
+                    SwigAuthenticateError::PermissionDeniedSecp256k1SignatureReused
+                },
+                _ => SwigAuthenticateError::PermissionDeniedSecp256r1SignatureReused,
+            };
+            assert_eq!(error, ProgramError::from(expected), "{kind:?}");
+            assert_eq!(data.0, before);
+        }
+    }
+
+    #[test]
+    fn session_replacement_preserves_counter_and_policy_but_clears_active_session() {
         for kind in [
-            AuthorityType::Secp256k1,
             AuthorityType::Secp256k1Session,
-            AuthorityType::Secp256r1,
             AuthorityType::Secp256r1Session,
         ] {
             let mut data = Buffer([0; 256]);
-            let len = swig_state::authority::authority_type_to_length(&kind).unwrap();
-            let role_len = Position::LEN + len;
-            for (i, (key, counter)) in [(old_key, 99u32), (new_key, 31u32)].iter().enumerate() {
-                let at = i * role_len;
-                data.0[at..at + 2].copy_from_slice(&(kind as u16).to_le_bytes());
-                data.0[at + 2..at + 4].copy_from_slice(&(len as u16).to_le_bytes());
-                data.0[at + 8..at + 12].copy_from_slice(&(i as u32).to_le_bytes());
-                data.0[at + 12..at + 16].copy_from_slice(&((at + role_len) as u32).to_le_bytes());
-                data.0[at + 16..at + 49].copy_from_slice(key);
-                data.0[at + 52..at + 56].copy_from_slice(&counter.to_le_bytes());
-            }
-            let mut swig = Swig::new([1; 32], 255, 254);
-            swig.roles = 2;
+            let end = fixture(&mut data, kind, &[([2; 33], 7)]);
+            // Both session layouts have this shared prefix, followed by the
+            // session key, maximum session age and current expiration.
+            data.0[56..88].fill(9);
+            data.0[88..96].copy_from_slice(&100u64.to_le_bytes());
+            data.0[96..104].copy_from_slice(&90u64.to_le_bytes());
             let mut expected = data.0;
-            expected[16..49].copy_from_slice(&new_key);
-            expected[52..56].copy_from_slice(&31u32.to_le_bytes());
-            replace_target_signer(
-                &swig,
-                &mut data.0[..2 * role_len],
-                &[2; 32],
-                1,
-                0,
-                &new_key,
-                None,
-            )
-            .unwrap();
-            assert_eq!(data.0, expected);
+            expected[16..49].fill(3);
+            expected[56..88].fill(0);
+            expected[96..104].fill(0);
+            let mut swig = Swig::new([1; 32], 255, 254);
+            swig.roles = 1;
+            replace_target_signer(&swig, &mut data.0[..end], &[2; 32], 1, 0, &[3; 33], None)
+                .unwrap();
+            assert_eq!(data.0, expected, "{kind:?}");
         }
     }
 }

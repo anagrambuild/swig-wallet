@@ -3186,7 +3186,7 @@ enum CuScenario {
     /// No tail at all.
     NoTail,
     /// A tail (rent claimer) without a lock entry.
-    TailWithoutLocks,
+    RentClaimerWithoutLocks,
     /// One active lock on a token account that is not in the transaction.
     OneLockNotTouched,
     /// One other role's active lock on the wallet's SOL: floor check only.
@@ -3214,7 +3214,7 @@ fn lock_scenario_cu(limited: bool, scenario: CuScenario) -> u64 {
     let expiry = w.slot() + 500;
     match scenario {
         CuScenario::NoTail => {},
-        CuScenario::TailWithoutLocks => {
+        CuScenario::RentClaimerWithoutLocks => {
             let claimer = Keypair::new().pubkey();
             w.context.svm.airdrop(&claimer, LAMPORTS_PER_SOL).unwrap();
             set_rent_claimer_with_ed25519(&mut w.context, &w.swig, &root, ROOT_ROLE, claimer)
@@ -3256,7 +3256,7 @@ fn sign_v2_lock_cu_table() {
     use CuScenario::*;
     let scenarios = [
         NoTail,
-        TailWithoutLocks,
+        RentClaimerWithoutLocks,
         OneLockNotTouched,
         OneOtherRolesLockGuarded,
         OneLockCaptured,
@@ -3272,9 +3272,10 @@ fn sign_v2_lock_cu_table() {
         for (scenario, cu) in scenarios.iter().zip(&cu) {
             println!("LOCK_CU {signer} {scenario:?} {cu}");
         }
-        // Wallets without a lock entry pay only for finding none.
+        // A configured rent claimer scans writable candidates that can become
+        // wallet-owned token accounts during CPI.
         assert!(
-            cu[1] - cu[0] < 150,
+            cu[1] - cu[0] <= 450,
             "{signer}: lock-free tail costs {}",
             cu[1] - cu[0]
         );

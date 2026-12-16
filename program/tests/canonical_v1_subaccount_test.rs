@@ -581,3 +581,36 @@ fn alternate_cannot_close_v1_subaccount() {
         wallet_before + child_before
     );
 }
+
+#[test]
+fn canonical_parent_rejects_valid_noncanonical_child_without_mutation() {
+    let mut f = Fixture::new(false);
+    let id = [42; 32];
+    let (child, bump) = (0..f.child_bump)
+        .rev()
+        .find_map(|bump| {
+            Pubkey::create_program_address(
+                &swig_state::swig::sub_account_seeds_with_bump(&id, &0u32.to_le_bytes(), &[bump]),
+                &program_id(),
+            )
+            .ok()
+            .map(|key| (key, bump))
+        })
+        .unwrap();
+    let ix = CreateSubAccountInstruction::new_with_ed25519_authority(
+        f.canonical,
+        f.root.pubkey(),
+        f.root.pubkey(),
+        child,
+        0,
+        bump,
+    )
+    .unwrap();
+    assert_rejected_unchanged(
+        &mut f.context,
+        &f.root,
+        ix,
+        SwigError::InvalidSeedSubAccount,
+        f.canonical,
+    );
+}

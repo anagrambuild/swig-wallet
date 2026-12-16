@@ -1051,3 +1051,151 @@ fn t22_native_reserve_refresh_rejects_personal_spending_and_metadata_changes() {
         }
     }
 }
+
+#[test]
+fn approved_non_native_close_charges_only_surplus_sol() {
+    use solana_sdk::{account::Account, program_pack::Pack};
+    use spl_token_2022_interface::state::{Account as TokenAccount, AccountState};
+    use swig_state::action::{sol_destination_limit::SolDestinationLimit, sol_limit::SolLimit};
+
+    for dedicated in [true, false] {
+        for ceiling in [49, 100] {
+            let mut context = setup_test_context().unwrap();
+            let root = Keypair::new();
+            let delegate = Keypair::new();
+            let (swig, _) = create_swig_ed25519(&mut context, &root, rand::random()).unwrap();
+            let (wallet, _) = Pubkey::find_program_address(
+                &swig_wallet_address_seeds(swig.as_ref()),
+                &program_id(),
+            );
+            context.svm.airdrop(&root.pubkey(), 2_000_000).unwrap();
+            context.svm.airdrop(&delegate.pubkey(), 2_000_000).unwrap();
+            let token_program = Pubkey::from_str(TOKEN_2022).unwrap();
+            let source = Pubkey::new_unique();
+            let mut data = vec![0u8; TokenAccount::LEN];
+            TokenAccount::pack(
+                TokenAccount {
+                    mint: Pubkey::new_unique(),
+                    owner: wallet,
+                    state: AccountState::Initialized,
+                    ..TokenAccount::default()
+                },
+                &mut data,
+            )
+            .unwrap();
+            let rent = context.svm.minimum_balance_for_rent_exemption(data.len());
+            context
+                .svm
+                .set_account(
+                    source,
+                    Account {
+                        data,
+                        owner: token_program,
+                        lamports: rent + 50,
+                        executable: false,
+                        rent_epoch: 0,
+                    },
+                )
+                .unwrap();
+            let mut permissions = vec![
+                ClientAction::CloseSwigAuthority(CloseSwigAuthority {}),
+                ClientAction::SolLimit(SolLimit { amount: ceiling }),
+                ClientAction::ProgramAll(ProgramAll),
+            ];
+            if dedicated {
+                permissions.push(ClientAction::SolDestinationLimit(SolDestinationLimit {
+                    destination: root.pubkey().to_bytes(),
+                    amount: 75,
+                }));
+            }
+            add_authority_with_ed25519_root(
+                &mut context,
+                &swig,
+                &root,
+                AuthorityConfig {
+                    authority_type: AuthorityType::Ed25519,
+                    authority: delegate.pubkey().as_ref(),
+                },
+                permissions,
+            )
+            .unwrap();
+
+            let before = context.svm.get_account(&root.pubkey()).unwrap().lamports;
+            let snapshots =
+                [swig, wallet, source, root.pubkey()].map(|key| context.svm.get_account(&key));
+            let result = if dedicated {
+                close_request(
+                    &mut context,
+                    &swig,
+                    &wallet,
+                    &delegate,
+                    &root.pubkey(),
+                    &token_program,
+                    &[source],
+                    1,
+                )
+            } else {
+                let inner = spl_token_2022_interface::instruction::close_account(
+                    &token_program,
+                    &source,
+                    &root.pubkey(),
+                    &wallet,
+                    &[],
+                )
+                .unwrap();
+                let signed =
+                    SignV2Instruction::new_ed25519(swig, wallet, delegate.pubkey(), inner, 1)
+                        .unwrap();
+                let payer = &context.default_payer;
+                let msg = v0::Message::try_compile(
+                    &payer.pubkey(),
+                    &[signed],
+                    &[],
+                    context.svm.latest_blockhash(),
+                )
+                .unwrap();
+                let tx =
+                    VersionedTransaction::try_new(VersionedMessage::V0(msg), &[payer, &delegate])
+                        .unwrap();
+                context.svm.send_transaction(tx)
+            };
+            if ceiling < 50 {
+                assert_eq!(
+                    result.unwrap_err().err,
+                    TransactionError::InstructionError(
+                        0,
+                        InstructionError::Custom(
+                            SwigAuthenticateError::PermissionDeniedInsufficientBalance as u32
+                        )
+                    )
+                );
+                assert_eq!(
+                    [swig, wallet, source, root.pubkey()].map(|key| context.svm.get_account(&key)),
+                    snapshots
+                );
+                continue;
+            }
+            result.unwrap();
+            assert_eq!(
+                context.svm.get_account(&root.pubkey()).unwrap().lamports - before,
+                rent + 50
+            );
+            let config = context.svm.get_account(&swig).unwrap();
+            let state = SwigWithRoles::from_bytes(&config.data).unwrap();
+            let role = state.get_role(1).unwrap().unwrap();
+            assert_eq!(
+                role.get_action::<SolLimit>(&[]).unwrap().unwrap().amount,
+                50
+            );
+            if dedicated {
+                assert_eq!(
+                    role.get_action::<SolDestinationLimit>(root.pubkey().as_ref())
+                        .unwrap()
+                        .unwrap()
+                        .amount,
+                    25
+                );
+            }
+        }
+    }
+}

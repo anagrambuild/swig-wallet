@@ -1,3 +1,4 @@
+use crate::signer::ReleaseSigner;
 use std::{
     fs,
     io::{self, Read, Write},
@@ -10,12 +11,8 @@ use anyhow::{anyhow, ensure, Context, Result};
 use serde::Serialize;
 use solana_loader_v3_interface::instruction;
 use solana_sdk::{
-    commitment_config::CommitmentConfig,
-    hash::Hash,
-    message::Message,
-    pubkey::Pubkey,
-    signature::{Keypair, Signer},
-    transaction::Transaction,
+    commitment_config::CommitmentConfig, hash::Hash, message::Message, pubkey::Pubkey,
+    signature::Signer, transaction::Transaction,
 };
 use squads_multisig::{
     solana_rpc_client::nonblocking::rpc_client::RpcClient,
@@ -49,7 +46,7 @@ pub async fn close_buffer(
     rpc: &RpcClient,
     cluster: Cluster,
     buffer: Pubkey,
-    authority: &Keypair,
+    authority: &ReleaseSigner,
     output_dir: &Path,
 ) -> Result<BufferCloseReceipt> {
     ensure!(
@@ -179,7 +176,7 @@ pub enum UploadProfile {
 pub fn upload_buffer(
     rpc_url: &str,
     profile: UploadProfile,
-    authority: &Keypair,
+    authority: &ReleaseSigner,
     binary: &[u8],
     solana_cli: &Path,
     output_dir: &Path,
@@ -187,7 +184,7 @@ pub fn upload_buffer(
     let private = tempfile::tempdir().context("Could not create private upload directory")?;
     let mut authority_file = tempfile::NamedTempFile::new_in(private.path())?;
     let mut buffer_file = tempfile::NamedTempFile::new_in(private.path())?;
-    let buffer = Keypair::new();
+    let buffer = ReleaseSigner::generate()?;
     authority_file.write_all(&Zeroizing::new(serde_json::to_vec(
         &authority.to_bytes().as_slice(),
     )?))?;
@@ -206,11 +203,24 @@ pub fn upload_buffer(
     eprintln!("Uploading buffer: address={address} bytes={}", binary.len());
     // Raw uploader output can contain RPC credentials or signing material.
     // Drain stderr privately and report only recognized, fixed diagnostics.
+    let rpc_config = tempfile::NamedTempFile::new_in(private.path())?;
+    serde_json::to_writer(
+        rpc_config.as_file(),
+        &serde_json::json!({
+            "json_rpc_url": rpc_url,
+            "websocket_url": "",
+            "keypair_path": authority_file.path(),
+            "address_labels": {},
+            "commitment": "confirmed",
+        }),
+    )?;
     let mut command = Command::new(solana_cli);
     command
         .args(["program", "write-buffer"])
         .arg(&binary_path)
-        .args(["--url", rpc_url, "--max-len", &binary.len().to_string()]);
+        .arg("--config")
+        .arg(rpc_config.path())
+        .args(["--max-len", &binary.len().to_string()]);
     match profile {
         // Mainnet RPC uploads can outlive three blockhash windows. Retry only
         // unconfirmed writes with fresh blockhashes before giving up.

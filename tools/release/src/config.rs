@@ -1,7 +1,8 @@
+use crate::signer::ReleaseSigner;
 use std::{env, str::FromStr};
 
 use anyhow::{anyhow, ensure, Result};
-use solana_sdk::{pubkey::Pubkey, signature::Keypair};
+use solana_sdk::pubkey::Pubkey;
 use zeroize::Zeroizing;
 
 // Deliberately no Debug: the RPC URL can contain credentials.
@@ -71,7 +72,7 @@ pub fn load_rpc_url() -> Result<String> {
     Ok(rpc_url)
 }
 
-pub fn load_program_authority() -> Result<Keypair> {
+pub fn load_program_authority() -> Result<ReleaseSigner> {
     let secret = Zeroizing::new(
         env::var("PROGRAM_AUTHORITY_KEYPAIR")
             .map_err(|_| anyhow!("PROGRAM_AUTHORITY_KEYPAIR is required"))?,
@@ -80,23 +81,23 @@ pub fn load_program_authority() -> Result<Keypair> {
         Zeroizing::new(serde_json::from_str::<Vec<u8>>(&secret).map_err(|_| {
             anyhow!("PROGRAM_AUTHORITY_KEYPAIR must be a Solana keypair JSON array")
         })?);
-    Keypair::try_from(bytes.as_slice()).map_err(|_| {
+    ReleaseSigner::from_bytes(bytes.as_slice()).map_err(|_| {
         anyhow!("PROGRAM_AUTHORITY_KEYPAIR must contain a valid 64-byte Solana keypair")
     })
 }
 
-pub fn load_proposer() -> Result<Keypair> {
+pub fn load_proposer() -> Result<ReleaseSigner> {
     let secret = Zeroizing::new(
         env::var("PROPOSER_KEYPAIR").map_err(|_| anyhow!("PROPOSER_KEYPAIR is required"))?,
     );
     parse_proposer(&secret)
 }
 
-pub fn parse_proposer(secret: &str) -> Result<Keypair> {
+pub fn parse_proposer(secret: &str) -> Result<ReleaseSigner> {
     let bytes = Zeroizing::new(
         serde_json::from_str::<Vec<u8>>(secret)
             .map_err(|_| anyhow!("PROPOSER_KEYPAIR must be a Solana keypair JSON array"))?,
     );
-    Keypair::try_from(bytes.as_slice())
+    ReleaseSigner::from_bytes(bytes.as_slice())
         .map_err(|_| anyhow!("PROPOSER_KEYPAIR must contain a valid 64-byte Solana keypair"))
 }

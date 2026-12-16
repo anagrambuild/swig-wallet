@@ -1,15 +1,11 @@
+use crate::signer::ReleaseSigner;
 use std::path::Path;
 
 use anyhow::{anyhow, ensure, Context, Result};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use solana_loader_v3_interface::{instruction, state::UpgradeableLoaderState};
-use solana_sdk::{
-    account::Account,
-    hash::Hash,
-    pubkey::Pubkey,
-    signature::{Keypair, Signer},
-};
+use solana_sdk::{account::Account, hash::Hash, pubkey::Pubkey, signature::Signer};
 use solana_sdk_ids::{bpf_loader_upgradeable, system_program};
 use squads_multisig::solana_rpc_client::nonblocking::rpc_client::RpcClient;
 
@@ -62,7 +58,7 @@ pub struct DeploymentReceipt {
 pub async fn check(
     rpc: &RpcClient,
     config: &DevnetConfig,
-    authority: &Keypair,
+    authority: &ReleaseSigner,
     binary: &[u8],
 ) -> Result<DevnetCheckReceipt> {
     let genesis = rpc
@@ -159,7 +155,7 @@ pub fn validate_preflight(saved: &DevnetCheckReceipt, current: &DevnetCheckRecei
 pub async fn ensure_capacity(
     rpc: &RpcClient,
     config: &DevnetConfig,
-    authority: &Keypair,
+    authority: &ReleaseSigner,
     binary: &[u8],
     saved: &DevnetCheckReceipt,
     output_dir: &Path,
@@ -227,7 +223,7 @@ pub fn validate_deployed_binary(program_data: &Account, binary: &[u8]) -> Result
 pub async fn deploy(
     rpc: &RpcClient,
     config: &DevnetConfig,
-    authority: &Keypair,
+    authority: &ReleaseSigner,
     binary: &[u8],
     request: DeploymentRequest,
     output_dir: &Path,

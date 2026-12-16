@@ -12,7 +12,6 @@ use solana_sdk::{
     transaction::{TransactionError, VersionedTransaction},
 };
 use swig::{actions::sign_v2::SignV2Args, error::SwigError};
-use swig_compact_instructions::InstructionError as CompactInstructionError;
 use swig_interface::SignV2Instruction;
 use swig_state::{
     swig::{swig_account_seeds, swig_wallet_address_seeds},
@@ -152,10 +151,7 @@ fn compact_system_transfer_requires_two_accounts() {
 
     assert_eq!(
         error,
-        TransactionError::InstructionError(
-            0,
-            InstructionError::Custom(CompactInstructionError::InvalidAccountCount as u32),
-        )
+        TransactionError::InstructionError(0, InstructionError::MissingAccount)
     );
     assert_eq!(
         fixture.context.svm.get_balance(&fixture.wallet).unwrap(),

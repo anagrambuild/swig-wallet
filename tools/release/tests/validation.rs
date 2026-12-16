@@ -1,10 +1,7 @@
 use anyhow::Result;
 use solana_loader_v3_interface::state::UpgradeableLoaderState;
 use solana_sdk::{
-    account::Account,
-    pubkey::Pubkey,
-    signature::{Keypair, Signer},
-    transaction::TransactionError,
+    account::Account, pubkey::Pubkey, signature::Signer, transaction::TransactionError,
 };
 use solana_sdk_ids::bpf_loader_upgradeable;
 use squads_multisig::{
@@ -12,6 +9,7 @@ use squads_multisig::{
     pda::{get_multisig_pda, get_vault_pda},
     state::{Member, Multisig, Permission, Permissions},
 };
+use swig_release::signer::ReleaseSigner;
 use swig_release::{
     accounts::{validate_buffer, validate_capacity, validate_multisig, validate_program},
     config::{parse_proposer, ReleaseConfig},
@@ -258,7 +256,7 @@ fn multisig_requires_configured_owner_pda_and_initiate_permission() -> Result<()
 
 #[test]
 fn secret_errors_never_echo_key_material() -> Result<()> {
-    let key = Keypair::new();
+    let key = ReleaseSigner::generate()?;
     let json = serde_json::to_string(&key.to_bytes().to_vec())?;
     assert_eq!(parse_proposer(&json)?.pubkey(), key.pubkey());
     let sentinel = "secret-should-not-appear";

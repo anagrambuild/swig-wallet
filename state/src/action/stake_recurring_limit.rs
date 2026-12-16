@@ -30,6 +30,24 @@ pub struct StakeRecurringLimit {
 }
 
 impl StakeRecurringLimit {
+    pub(super) fn valid_stored_layout(data: &[u8]) -> Result<bool, ProgramError> {
+        if data.len() != Self::LEN {
+            return Ok(false);
+        }
+
+        let recurring_amount = u64::from_le_bytes(
+            data[0..8]
+                .try_into()
+                .map_err(|_| ProgramError::InvalidAccountData)?,
+        );
+        let current_amount = u64::from_le_bytes(
+            data[24..32]
+                .try_into()
+                .map_err(|_| ProgramError::InvalidAccountData)?,
+        );
+        Ok(data[8..16] != [0; 8] && current_amount <= recurring_amount)
+    }
+
     /// Processes a staking operation and updates the remaining limit.
     ///
     /// This method handles both staking (increasing) and unstaking (decreasing)

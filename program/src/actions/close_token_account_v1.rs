@@ -6,7 +6,11 @@
 
 use no_padding::NoPadding;
 use pinocchio::{
-    account_info::AccountInfo, memory::sol_memcmp, program_error::ProgramError, pubkey::Pubkey,
+    account_info::AccountInfo,
+    memory::sol_memcmp,
+    program_error::ProgramError,
+    pubkey::Pubkey,
+    sysvars::{rent::Rent, Sysvar},
     ProgramResult,
 };
 use pinocchio_pubkey::from_str;
@@ -320,6 +324,26 @@ pub fn close_token_account_v1(
                 if !general_limit && !destination_limit {
                     return Err(SwigAuthenticateError::PermissionDeniedMissingPermission.into());
                 }
+            }
+        } else if token_program_id == &SPL_TOKEN_2022_ID && !unrestricted_spend {
+            let floor = crate::util::rent::minimum_balance(&Rent::get()?, token_data.len());
+            let surplus = super::sign_v2::token_2022_sol_debit(token_account.lamports(), 0, floor);
+            if surplus != 0 {
+                let destinations = super::sign_v2::has_sol_destination_limits(role.actions)?;
+                if destinations {
+                    super::sign_v2::consume_sol_destination_limit(
+                        role.actions,
+                        ctx.accounts.destination.key(),
+                        surplus,
+                        current_slot,
+                    )?;
+                }
+                super::sign_v2::consume_general_sol_limit(
+                    role.actions,
+                    surplus,
+                    current_slot,
+                    destinations,
+                )?;
             }
         }
     }

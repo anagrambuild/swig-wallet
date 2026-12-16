@@ -1,3 +1,4 @@
+use crate::signer::ReleaseSigner;
 use std::{fs, path::Path, time::Duration};
 
 use anyhow::{anyhow, ensure, Context, Result};
@@ -5,9 +6,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use solana_loader_v3_interface::{instruction, state::UpgradeableLoaderState};
 use solana_sdk::{
-    commitment_config::CommitmentConfig,
-    pubkey::Pubkey,
-    signature::{Keypair, Signer},
+    commitment_config::CommitmentConfig, hash::Hash, pubkey::Pubkey, signature::Signer,
 };
 use squads_multisig::{
     anchor_lang::{AccountDeserialize, AnchorSerialize},
@@ -21,6 +20,7 @@ use squads_multisig::{
 use crate::{
     accounts::{read_upgrade_accounts, validate_buffer, validate_capacity},
     config::ReleaseConfig,
+    ottersec::MAINNET_GENESIS_HASH,
     program::{
         required_program_extension, send_and_confirm, ProgramExtensionReceipt, ProgramTransaction,
     },
@@ -89,13 +89,26 @@ pub fn read_binary(path: &Path) -> Result<Vec<u8>> {
     Ok(binary)
 }
 
+async fn require_mainnet(rpc: &RpcClient) -> Result<()> {
+    let genesis = rpc
+        .get_genesis_hash()
+        .await
+        .map_err(|_| anyhow!("Could not read cluster genesis hash"))?;
+    ensure!(
+        genesis == MAINNET_GENESIS_HASH.parse::<Hash>()?,
+        "Release RPC is not on mainnet"
+    );
+    Ok(())
+}
+
 pub async fn check(
     rpc: &RpcClient,
     config: &ReleaseConfig,
-    proposer: &Keypair,
+    proposer: &ReleaseSigner,
     binary: &[u8],
     manifest: &VerificationManifest,
 ) -> Result<CheckReceipt> {
+    require_mainnet(rpc).await?;
     manifest.validate(binary, &manifest.commit)?;
     let verification = read_verification_instruction(rpc, config, manifest).await?;
     let verification_hash = format!(
@@ -129,7 +142,7 @@ pub async fn check(
     let proposal = build_proposal(
         config,
         proposer.pubkey(),
-        Keypair::new().pubkey(),
+        Pubkey::new_unique(),
         transaction_index,
         accounts.multisig.members.len(),
         verification.instruction,
@@ -189,7 +202,7 @@ pub async fn check(
 pub async fn prepare(
     rpc: &RpcClient,
     config: &ReleaseConfig,
-    proposer: &Keypair,
+    proposer: &ReleaseSigner,
     binary: &[u8],
     manifest: &VerificationManifest,
     output_dir: &Path,
@@ -280,10 +293,11 @@ pub struct ProposalRequest {
 pub async fn propose(
     rpc: &RpcClient,
     config: &ReleaseConfig,
-    proposer: &Keypair,
+    proposer: &ReleaseSigner,
     binary: &[u8],
     request: ProposalRequest,
 ) -> Result<ProposalReceipt> {
+    require_mainnet(rpc).await?;
     validate_release_identity(&request.source_commit, &request.tag)?;
     request
         .verification

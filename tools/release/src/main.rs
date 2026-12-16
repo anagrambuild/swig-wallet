@@ -233,6 +233,7 @@ async fn main() -> Result<()> {
                 &fs::read(verification).context("Could not read verification manifest")?,
             )?;
             let receipt = check(&rpc, &config, &proposer, &binary, &manifest).await?;
+            validate_capacity(binary.len(), receipt.program_capacity_bytes)?;
             eprintln!(
                 "Preflight passed: bytes={} capacity={} transaction_index={}",
                 receipt.binary_bytes, receipt.program_capacity_bytes, receipt.transaction_index

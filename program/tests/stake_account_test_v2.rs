@@ -5,15 +5,15 @@ use std::{str::FromStr, thread, time::Duration};
 
 use common::*;
 use solana_client::{
-    rpc_client::RpcClient, rpc_config::RpcSendTransactionConfig, rpc_response::RpcVoteAccountInfo,
+    client_error::ClientError, rpc_client::RpcClient, rpc_response::RpcVoteAccountInfo,
 };
 use solana_compute_budget_interface::ComputeBudgetInstruction;
 use solana_program::pubkey::Pubkey as SolanaPubkey;
 use solana_sdk::{
-    instruction::{AccountMeta, Instruction},
+    instruction::{Instruction, InstructionError},
     message::{v0, Message, VersionedMessage},
     signature::{Keypair, Signature, Signer},
-    transaction::{Transaction, VersionedTransaction},
+    transaction::{Transaction, TransactionError},
 };
 use solana_stake_interface::{
     instruction::{
@@ -25,11 +25,11 @@ use swig_interface::{AuthorityConfig, ClientAction, SignV2Instruction};
 use swig_state::{
     action::{
         all::All, program::Program, stake_all::StakeAll, stake_limit::StakeLimit,
-        stake_recurring_limit::StakeRecurringLimit,
+        stake_recurring_limit::StakeRecurringLimit, Permission,
     },
     authority::AuthorityType,
     swig::{swig_account_seeds, swig_wallet_address_seeds, SwigWithRoles},
-    StakeAccountState,
+    SwigAuthenticateError,
 };
 
 // Constants
@@ -494,6 +494,120 @@ fn test_stake_with_unlimited_permission_v2() {
     );
 }
 
+/// A full withdrawal closes the Stake-owned account by draining its rent and
+/// principal and truncating its data. StakeAll must permit that terminal state.
+#[test]
+fn test_stake_all_full_withdrawal_closes_account_v2() {
+    let context = TestContext::new();
+    let stake_account = Keypair::new();
+    let destination = Keypair::new();
+    let root_authority = Keypair::new();
+    let bob = Keypair::new();
+    let id = rand::random::<[u8; 32]>();
+
+    let (swig_account, swig_wallet_address) = setup_bounded_role_wallet(
+        &context,
+        &root_authority,
+        &bob,
+        vec![
+            ClientAction::Program(Program {
+                program_id: STAKE_PROGRAM_ID.to_bytes(),
+            }),
+            ClientAction::StakeAll(StakeAll {}),
+        ],
+        id,
+    )
+    .expect("Failed to set up StakeAll role");
+
+    create_initialized_stake_account(&context, &stake_account, &swig_wallet_address, 100_000_000)
+        .expect("Failed to create wallet-controlled stake account");
+
+    let stake_before = context
+        .client
+        .get_account(&stake_account.pubkey())
+        .expect("Failed to read stake account");
+    assert_eq!(stake_before.owner, STAKE_PROGRAM_ID);
+    assert_eq!(&stake_before.data[..4], &1u32.to_le_bytes());
+    assert_eq!(&stake_before.data[44..76], swig_wallet_address.as_ref());
+    let full_balance = stake_before.lamports;
+    let (result, delta) = withdraw_through_swig(
+        &context,
+        &swig_account,
+        &swig_wallet_address,
+        &bob,
+        &stake_account.pubkey(),
+        &destination.pubkey(),
+        full_balance,
+    );
+
+    assert!(result.is_ok(), "StakeAll full close failed: {result:?}");
+    assert_eq!(
+        delta, full_balance,
+        "destination must receive rent and principal"
+    );
+    assert_eq!(
+        context.client.get_balance(&stake_account.pubkey()).unwrap(),
+        0,
+        "closed stake account must be drained"
+    );
+}
+
+/// The terminal-state exception is specific to StakeAll; a bounded stake
+/// role must not bypass the integrity check by draining the account.
+#[test]
+fn test_stake_limit_full_withdrawal_is_rolled_back_v2() {
+    let context = TestContext::new();
+    let stake_account = Keypair::new();
+    let destination = Keypair::new();
+    let root_authority = Keypair::new();
+    let bob = Keypair::new();
+    let id = rand::random::<[u8; 32]>();
+
+    let (swig_account, swig_wallet_address) = setup_bounded_role_wallet(
+        &context,
+        &root_authority,
+        &bob,
+        vec![
+            ClientAction::Program(Program {
+                program_id: STAKE_PROGRAM_ID.to_bytes(),
+            }),
+            ClientAction::StakeLimit(StakeLimit {
+                amount: 200_000_000,
+            }),
+        ],
+        id,
+    )
+    .expect("Failed to set up bounded stake role");
+
+    create_initialized_stake_account(&context, &stake_account, &swig_wallet_address, 100_000_000)
+        .expect("Failed to create wallet-controlled stake account");
+
+    let full_balance = context
+        .client
+        .get_balance(&stake_account.pubkey())
+        .expect("Failed to read stake balance");
+    let (result, delta) = withdraw_through_swig(
+        &context,
+        &swig_account,
+        &swig_wallet_address,
+        &bob,
+        &stake_account.pubkey(),
+        &destination.pubkey(),
+        full_balance,
+    );
+
+    assert!(
+        format!("{result:?}").contains(SWIG_ACCOUNT_DATA_MODIFIED_ERROR),
+        "bounded stake full close must fail the integrity check: {result:?}"
+    );
+    assert_eq!(delta, 0, "rejected close must not credit the destination");
+    assert_eq!(
+        context.client.get_balance(&stake_account.pubkey()).unwrap(),
+        full_balance,
+        "rejected close must preserve the stake account"
+    );
+}
+
 /// `StakeLimit` caps total stake movement: within-limit succeeds, over-limit is
 /// rejected and moves no lamports.
 #[test]
@@ -938,17 +1052,8 @@ fn test_stake_limit_enforced_for_delegated_and_deactivated_v2() {
     assert_eq!(delta, 0, "rejected withdrawal must move no lamports");
 }
 
-/// PoC for the reported SignV2 StakeLimit bypass.
-///
-/// SignV2 CPI-signs as the Swig *wallet* PDA (account index 1), but the stake
-/// account classifier keys `SwigStakeAccount` off `authorized_withdrawer` being
-/// the Swig *config* PDA (account index 0). A stake account whose withdrawer is
-/// the wallet PDA is therefore misclassified as `None`, the post-CPI limit
-/// branch never runs, and `StakeLimit::run()` is never reached — while the
-/// `Program(Stake)` action still authorizes the CPI.
-///
-/// This test encodes the SECURE expectation (over-limit withdraw is rejected),
-/// so it FAILS while the bug exists and PASSES once fixed.
+/// The bounded role must respect its StakeLimit when the wallet PDA is the
+/// stake account's withdrawer.
 #[test]
 fn test_stake_withdraw_above_limit_via_wallet_pda_is_rejected_v2() {
     let context = TestContext::new();
@@ -957,164 +1062,70 @@ fn test_stake_withdraw_above_limit_via_wallet_pda_is_rejected_v2() {
     let root_authority = Keypair::new();
     let bounded_authority = Keypair::new();
 
-    let id = rand::random::<[u8; 32]>();
-
-    // Root role (role_id 0) must hold All or ManageAuthority — a root holding
-    // only Program(Stake) + StakeLimit is rejected at creation.
-    let swig_wallet_address = create_swig_ed25519_v2(
+    let (swig_account, swig_wallet_address) = setup_bounded_role_wallet(
         &context,
         &root_authority,
-        vec![ClientAction::All(All {})],
-        id,
-    )
-    .expect("Failed to create swig account");
-
-    let program_id = SolanaPubkey::from_str("swigypWHEksbC64pWKwah1WTeh9JXwx8H1rJHLdbQMB").unwrap();
-    let (swig_account, _) =
-        SolanaPubkey::find_program_address(&swig_account_seeds(&id), &program_id);
-
-    // Bounded second role (role_id 1): stake program access + StakeLimit of
-    // 10_000_000 lamports. Deliberately NO `All`, NO `StakeAll`, NO
-    // `ManageAuthority` on this role.
-    add_swig_ed25519_authority_v2(
-        &context,
-        &swig_account,
-        &root_authority,
-        &bounded_authority.pubkey(),
+        &bounded_authority,
         vec![
             ClientAction::Program(Program {
                 program_id: STAKE_PROGRAM_ID.to_bytes(),
             }),
             ClientAction::StakeLimit(StakeLimit { amount: 10_000_000 }),
         ],
+        rand::random(),
     )
-    .expect("Failed to add bounded second authority");
+    .expect("Failed to set up bounded role wallet");
 
-    // Sanity check: prove role 1's on-chain action list is exactly
-    // Program + StakeLimit (a bypass claim is meaningless otherwise).
-    let permission_name = |p: u16| -> String {
-        match p {
-            0 => "None".to_string(),
-            1 => "SolLimit".to_string(),
-            3 => "Program".to_string(),
-            7 => "All".to_string(),
-            8 => "ManageAuthority".to_string(),
-            10 => "StakeLimit".to_string(),
-            12 => "StakeAll".to_string(),
-            other => format!("Other({})", other),
-        }
-    };
-    let swig_data = context
-        .client
-        .get_account_data(&swig_account)
-        .expect("Failed to fetch swig account");
-    let swig_with_roles = SwigWithRoles::from_bytes(&swig_data).expect("Failed to parse swig");
-    let role_1 = swig_with_roles
-        .get_role(1)
-        .expect("get_role(1) failed")
-        .expect("role 1 missing");
-    let mut role_1_permissions = Vec::new();
-    let mut cursor = 0usize;
-    while cursor < role_1.actions.len() {
-        let permission = u16::from_le_bytes(role_1.actions[cursor..cursor + 2].try_into().unwrap());
-        let boundary =
-            u32::from_le_bytes(role_1.actions[cursor + 4..cursor + 8].try_into().unwrap()) as usize;
-        role_1_permissions.push(permission);
-        println!("role 1 action: {}", permission_name(permission));
-        cursor = boundary;
-    }
-    println!("role 1 permission tags: {:?}", role_1_permissions);
-    assert_eq!(
-        role_1_permissions,
-        vec![3u16, 10u16],
-        "role 1 must hold exactly Program + StakeLimit"
-    );
+    let swig_data = context.client.get_account_data(&swig_account).unwrap();
+    let swig = SwigWithRoles::from_bytes(&swig_data).unwrap();
+    let role = swig.get_role(1).unwrap().expect("role 1 missing");
+    let permissions: Vec<_> = role
+        .get_all_actions()
+        .unwrap()
+        .iter()
+        .map(|action| action.permission().unwrap())
+        .collect();
+    assert_eq!(permissions, [Permission::Program, Permission::StakeLimit]);
 
-    // Stake account with ~100_000_000 lamports principal (plus rent)
-    let rent = context
-        .client
-        .get_minimum_balance_for_rent_exemption(200)
-        .unwrap();
-    let principal: u64 = 100_000_000;
-    let create_tx = Transaction::new_signed_with_payer(
-        &[solana_system_interface::instruction::create_account(
-            &context.payer.pubkey(),
-            &stake_account.pubkey(),
-            rent + principal,
-            200,
-            &STAKE_PROGRAM_ID,
-        )],
-        Some(&context.payer.pubkey()),
-        &[&context.payer, &stake_account],
-        context.client.get_latest_blockhash().unwrap(),
-    );
-    context
-        .client
-        .send_and_confirm_transaction(&create_tx)
-        .unwrap();
+    create_initialized_stake_account(&context, &stake_account, &swig_wallet_address, 100_000_000)
+        .expect("Failed to create wallet-controlled stake account");
 
-    // Authorize the swig WALLET PDA as both staker and withdrawer — the exact
-    // arrangement SignV2 signs for.
-    let authorized = Authorized {
-        staker: swig_wallet_address,
-        withdrawer: swig_wallet_address,
-    };
-    let initialize_ix = stake_initialize(&stake_account.pubkey(), &authorized, &Lockup::default());
-    let initialize_tx = Transaction::new_signed_with_payer(
-        &[initialize_ix],
-        Some(&context.payer.pubkey()),
-        &[&context.payer],
-        context.client.get_latest_blockhash().unwrap(),
-    );
-    context
-        .client
-        .send_and_confirm_transaction(&initialize_tx)
-        .unwrap();
-
-    // Withdraw 60_000_000 lamports = 6x the StakeLimit, leaving the source
-    // rent-exempt (rent + 40_000_000 remaining). Signed by the BOUNDED
-    // authority with role_id 1.
-    let withdraw_amount: u64 = 60_000_000;
-    let withdraw_ix = withdraw(
-        &stake_account.pubkey(),
-        &swig_wallet_address,
-        &destination.pubkey(),
-        withdraw_amount,
-        None,
-    );
-
-    let dest_before = context
-        .client
-        .get_balance(&destination.pubkey())
-        .unwrap_or(0);
-    let result = sign_with_swig_v2_role(
+    let stake_before = context.client.get_balance(&stake_account.pubkey()).unwrap();
+    let (result, delta) = withdraw_through_swig(
         &context,
         &swig_account,
         &swig_wallet_address,
         &bounded_authority,
-        1, // role_id 1: the bounded second authority
-        withdraw_ix,
-    );
-    let dest_after = context
-        .client
-        .get_balance(&destination.pubkey())
-        .unwrap_or(0);
-    let delta = dest_after.saturating_sub(dest_before);
-
-    println!("Over-limit withdraw result: {:?}", result);
-    println!(
-        "Destination balance before={} after={} delta={} lamports",
-        dest_before, dest_after, delta
+        &stake_account.pubkey(),
+        &destination.pubkey(),
+        60_000_000,
     );
 
-    // SECURE expectation: rejected by the StakeLimit. Fails today if the bypass
-    // is real; passes once the stake classifier recognizes the wallet PDA.
-    assert!(
-        result.is_err(),
-        "STAKELIMIT BYPASS: withdrew {} lamports against StakeLimit {{ amount: 10_000_000 }} \
-         (destination delta: {} lamports)",
-        withdraw_amount,
-        delta
+    let error = result
+        .expect_err("withdrawal above the stake limit must fail")
+        .downcast::<ClientError>()
+        .expect("expected a transaction error");
+    assert_eq!(
+        error.get_transaction_error(),
+        Some(TransactionError::InstructionError(
+            0,
+            InstructionError::Custom(
+                SwigAuthenticateError::PermissionDeniedInsufficientBalance as u32
+            ),
+        )),
+        "expected a stake limit rejection, got {error:?}"
+    );
+    assert_eq!(
+        delta, 0,
+        "rejected withdrawal must not credit the destination"
+    );
+    assert_eq!(
+        context.client.get_balance(&stake_account.pubkey()).unwrap(),
+        stake_before
+    );
+    assert_eq!(
+        context.client.get_account_data(&swig_account).unwrap(),
+        swig_data
     );
 }
 

@@ -55,10 +55,20 @@ pub enum StakeAccountState {
     RewardsPool,
 }
 
+/// Instruction-local SOL accounting for a classified token account.
+#[derive(PartialEq, Debug, Copy, Clone)]
+pub enum TokenLamports {
+    Untracked,
+    Wrapped { reserve: u64 },
+    NonNative2022 { balance: u64, data_len: u32 },
+}
+
 /// Classifies different types of accounts within the system and their
 /// associated data.
 #[derive(PartialEq, Debug, Copy, Clone)]
 pub enum AccountClassification {
+    /// Runtime alias of an account already visited by the accounting pass.
+    Duplicate,
     /// No specific classification
     None,
     /// A main Swig v2 account with its lamport balance
@@ -74,9 +84,8 @@ pub enum AccountClassification {
         mint: [u8; 32],
         /// Token amount, or actual lamports (including rent) for WSOL.
         balance: u64,
-        /// Runtime-only reserve validated by SignV2 before its first CPI.
-        /// Other token accounts retain the amount-only integrity policy.
-        native_reserve: Option<u64>,
+        /// Lamports observed independently of token units.
+        lamports: TokenLamports,
         /// Amount spent from this account during this transaction
         spent: u64,
     },

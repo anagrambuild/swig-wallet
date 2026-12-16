@@ -1142,3 +1142,888 @@ fn new_account_keypair_can_sign_creation_with_personal_rent_payer() {
         rent
     );
 }
+
+#[test]
+fn sign_v2_blocks_cross_cpi_creation_rent_laundering() {
+    let mut context = setup_test_context().unwrap();
+    let alice = Keypair::new();
+    let created = Keypair::new();
+    let attacker = Keypair::new();
+    let (swig, _) = create_swig_ed25519(&mut context, &alice, rand::random()).unwrap();
+    let wallet =
+        Pubkey::find_program_address(&swig_wallet_address_seeds(swig.as_ref()), &program_id()).0;
+    context
+        .svm
+        .airdrop(&alice.pubkey(), 10_000_000_000)
+        .unwrap();
+    context.svm.airdrop(&wallet, 10_000_000_000).unwrap();
+
+    // CPI 1: wallet (not Alice) pays rent for a newly created 10 KiB account.
+    // CPI 2: attempts to launder that creation rent credit to steal SOL from Alice.
+    let space = 10_240usize;
+    let rent = context.svm.minimum_balance_for_rent_exemption(space);
+    let program_owner = Pubkey::new_unique();
+    let create_ix = solana_system_interface::instruction::create_account(
+        &wallet,
+        &created.pubkey(),
+        rent,
+        space as u64,
+        &program_owner,
+    );
+    let steal_ix =
+        solana_system_interface::instruction::transfer(&alice.pubkey(), &attacker.pubkey(), rent);
+
+    let base = vec![
+        AccountMeta::new(swig, false),
+        AccountMeta::new(wallet, false),
+        AccountMeta::new(alice.pubkey(), true),
+    ];
+    let (accounts, compact) =
+        compact_instructions(wallet, base, vec![create_ix, steal_ix]).unwrap();
+    let payload = compact.into_bytes().unwrap();
+    let args = SignV2Args::new(0, payload.len() as u16);
+    let ix = Instruction {
+        program_id: program_id(),
+        accounts,
+        data: [args.into_bytes().unwrap(), &payload, &[2]].concat(),
+    };
+
+    let before = context.svm.get_account(&alice.pubkey()).unwrap().lamports;
+    let message = v0::Message::try_compile(
+        &context.default_payer.pubkey(),
+        &[ix],
+        &[],
+        context.svm.latest_blockhash(),
+    )
+    .unwrap();
+    let tx = VersionedTransaction::try_new(
+        VersionedMessage::V0(message),
+        &[&context.default_payer, &alice, &created],
+    )
+    .unwrap();
+    let err = context.svm.send_transaction(tx).unwrap_err();
+    assert_eq!(err.err, isolation_error());
+    assert_eq!(
+        context.svm.get_account(&alice.pubkey()).unwrap().lamports,
+        before
+    );
+}
+
+#[test]
+fn sign_v2_allows_composable_multi_account_creation_paid_by_alice() {
+    let mut context = setup_test_context().unwrap();
+    let alice = Keypair::new();
+    let created_a = Keypair::new();
+    let created_b = Keypair::new();
+    let (swig, _) = create_swig_ed25519(&mut context, &alice, rand::random()).unwrap();
+    context
+        .svm
+        .airdrop(&alice.pubkey(), 10_000_000_000)
+        .unwrap();
+    let wallet =
+        Pubkey::find_program_address(&swig_wallet_address_seeds(swig.as_ref()), &program_id()).0;
+
+    // Two 10 KiB accounts (~0.144 SOL combined) genuinely funded by Alice in their
+    // respective CPIs remain allowed for composability.
+    let space = 10_240usize;
+    let rent = context.svm.minimum_balance_for_rent_exemption(space);
+    let program_owner = Pubkey::new_unique();
+    let inner_a = solana_system_interface::instruction::create_account(
+        &alice.pubkey(),
+        &created_a.pubkey(),
+        rent,
+        space as u64,
+        &program_owner,
+    );
+    let inner_b = solana_system_interface::instruction::create_account(
+        &alice.pubkey(),
+        &created_b.pubkey(),
+        rent,
+        space as u64,
+        &program_owner,
+    );
+
+    let base = vec![
+        AccountMeta::new(swig, false),
+        AccountMeta::new(wallet, false),
+        AccountMeta::new(alice.pubkey(), true),
+    ];
+    let (accounts, compact) = compact_instructions(wallet, base, vec![inner_a, inner_b]).unwrap();
+    let payload = compact.into_bytes().unwrap();
+    let args = SignV2Args::new(0, payload.len() as u16);
+    let ix = Instruction {
+        program_id: program_id(),
+        accounts,
+        data: [args.into_bytes().unwrap(), &payload, &[2]].concat(),
+    };
+
+    let before = context.svm.get_account(&alice.pubkey()).unwrap().lamports;
+    let message = v0::Message::try_compile(
+        &context.default_payer.pubkey(),
+        &[ix],
+        &[],
+        context.svm.latest_blockhash(),
+    )
+    .unwrap();
+    let tx = VersionedTransaction::try_new(
+        VersionedMessage::V0(message),
+        &[&context.default_payer, &alice, &created_a, &created_b],
+    )
+    .unwrap();
+    context
+        .svm
+        .send_transaction(tx)
+        .expect("composable multi-account creation genuinely paid by Alice should succeed");
+    assert_eq!(
+        before - context.svm.get_account(&alice.pubkey()).unwrap().lamports,
+        rent * 2
+    );
+}
+
+#[test]
+fn sign_v2_allows_fee_payer_front_then_refund_across_cpis() {
+    let mut context = setup_test_context().unwrap();
+    let alice = Keypair::new();
+    let (swig, _) = create_swig_ed25519(&mut context, &alice, rand::random()).unwrap();
+    let wallet =
+        Pubkey::find_program_address(&swig_wallet_address_seeds(swig.as_ref()), &program_id()).0;
+    context
+        .svm
+        .airdrop(&alice.pubkey(), 10_000_000_000)
+        .unwrap();
+    context.svm.airdrop(&wallet, 10_000_000_000).unwrap();
+
+    // CPI 1: outer signer fronts SOL; CPI 2: refunded back to outer signer.
+    let amount = 5_000_000u64;
+    let front_ix = solana_system_interface::instruction::transfer(&alice.pubkey(), &wallet, amount);
+    let refund_ix =
+        solana_system_interface::instruction::transfer(&wallet, &alice.pubkey(), amount);
+
+    let base = vec![
+        AccountMeta::new(swig, false),
+        AccountMeta::new(wallet, false),
+        AccountMeta::new(alice.pubkey(), true),
+    ];
+    let (accounts, compact) =
+        compact_instructions(wallet, base, vec![front_ix, refund_ix]).unwrap();
+    let payload = compact.into_bytes().unwrap();
+    let args = SignV2Args::new(0, payload.len() as u16);
+    let ix = Instruction {
+        program_id: program_id(),
+        accounts,
+        data: [args.into_bytes().unwrap(), &payload, &[2]].concat(),
+    };
+
+    let before = context.svm.get_account(&alice.pubkey()).unwrap().lamports;
+    let message = v0::Message::try_compile(
+        &context.default_payer.pubkey(),
+        &[ix],
+        &[],
+        context.svm.latest_blockhash(),
+    )
+    .unwrap();
+    let tx = VersionedTransaction::try_new(
+        VersionedMessage::V0(message),
+        &[&context.default_payer, &alice],
+    )
+    .unwrap();
+    context
+        .svm
+        .send_transaction(tx)
+        .expect("same-batch front-then-refund should succeed");
+    assert_eq!(
+        context.svm.get_account(&alice.pubkey()).unwrap().lamports,
+        before
+    );
+}
+
+#[test]
+fn sign_v2_blocks_three_cpi_cross_signer_ata_close_rent_laundering() {
+    let mut context = setup_test_context().unwrap();
+    let alice = Keypair::new();
+    let bob = Keypair::new();
+    let attacker = Keypair::new();
+    let (swig, _) = create_swig_ed25519(&mut context, &alice, rand::random()).unwrap();
+    let wallet =
+        Pubkey::find_program_address(&swig_wallet_address_seeds(swig.as_ref()), &program_id()).0;
+    context
+        .svm
+        .airdrop(&alice.pubkey(), 10_000_000_000)
+        .unwrap();
+    context.svm.airdrop(&bob.pubkey(), 10_000_000_000).unwrap();
+    context.svm.airdrop(&wallet, 10_000_000_000).unwrap();
+
+    let mint = setup_mint(&mut context.svm, &context.default_payer).unwrap();
+    let associated_token_program_id: Pubkey = "ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL"
+        .parse()
+        .unwrap();
+    let (ata, _) = Pubkey::find_program_address(
+        &[wallet.as_ref(), spl_token::ID.as_ref(), mint.as_ref()],
+        &associated_token_program_id,
+    );
+    let ata_rent = context.svm.minimum_balance_for_rent_exemption(165);
+
+    // CPI 1: Alice pays rent to create wallet's empty ATA.
+    // CPI 2: Bob transfers that same rent amount to attacker.
+    // CPI 3: Wallet closes the ATA and refunds rent to Alice.
+    let create_ata_ix = Instruction {
+        program_id: associated_token_program_id,
+        accounts: vec![
+            AccountMeta::new(alice.pubkey(), true),
+            AccountMeta::new(ata, false),
+            AccountMeta::new_readonly(wallet, false),
+            AccountMeta::new_readonly(mint, false),
+            AccountMeta::new_readonly(solana_system_interface::program::ID, false),
+            AccountMeta::new_readonly(spl_token::ID, false),
+        ],
+        data: vec![],
+    };
+    let steal_from_bob_ix =
+        solana_system_interface::instruction::transfer(&bob.pubkey(), &attacker.pubkey(), ata_rent);
+    let close_ata_ix =
+        spl_token::instruction::close_account(&spl_token::ID, &ata, &alice.pubkey(), &wallet, &[])
+            .unwrap();
+
+    let base = vec![
+        AccountMeta::new(swig, false),
+        AccountMeta::new(wallet, false),
+        AccountMeta::new(alice.pubkey(), true),
+        AccountMeta::new(bob.pubkey(), true),
+    ];
+    let (accounts, compact) = compact_instructions(
+        wallet,
+        base,
+        vec![create_ata_ix, steal_from_bob_ix, close_ata_ix],
+    )
+    .unwrap();
+    let payload = compact.into_bytes().unwrap();
+    let args = SignV2Args::new(0, payload.len() as u16);
+    let ix = Instruction {
+        program_id: program_id(),
+        accounts,
+        data: [args.into_bytes().unwrap(), &payload, &[2]].concat(),
+    };
+
+    let alice_before = context.svm.get_account(&alice.pubkey()).unwrap().lamports;
+    let bob_before = context.svm.get_account(&bob.pubkey()).unwrap().lamports;
+    let message = v0::Message::try_compile(
+        &context.default_payer.pubkey(),
+        &[ix],
+        &[],
+        context.svm.latest_blockhash(),
+    )
+    .unwrap();
+    let tx = VersionedTransaction::try_new(
+        VersionedMessage::V0(message),
+        &[&context.default_payer, &alice, &bob],
+    )
+    .unwrap();
+    let err = context.svm.send_transaction(tx).unwrap_err();
+    assert_eq!(err.err, isolation_error());
+    assert_eq!(
+        context.svm.get_account(&alice.pubkey()).unwrap().lamports,
+        alice_before
+    );
+    assert_eq!(
+        context.svm.get_account(&bob.pubkey()).unwrap().lamports,
+        bob_before
+    );
+}
+
+#[test]
+fn sign_v2_blocks_paid_ata_close_and_wallet_recreate_at_same_key() {
+    let mut context = setup_test_context().unwrap();
+    let alice = Keypair::new();
+    let bob = Keypair::new();
+    let attacker = Keypair::new();
+    let (swig, _) = create_swig_ed25519(&mut context, &alice, rand::random()).unwrap();
+    let wallet =
+        Pubkey::find_program_address(&swig_wallet_address_seeds(swig.as_ref()), &program_id()).0;
+    context
+        .svm
+        .airdrop(&alice.pubkey(), 10_000_000_000)
+        .unwrap();
+    context.svm.airdrop(&bob.pubkey(), 10_000_000_000).unwrap();
+    context.svm.airdrop(&wallet, 10_000_000_000).unwrap();
+
+    let mint = setup_mint(&mut context.svm, &context.default_payer).unwrap();
+    let ata_program = Pubkey::from_str_const("ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL");
+    let ata = Pubkey::find_program_address(
+        &[wallet.as_ref(), spl_token::ID.as_ref(), mint.as_ref()],
+        &ata_program,
+    )
+    .0;
+    let create_with_payer = |payer: Pubkey| Instruction {
+        program_id: ata_program,
+        accounts: vec![
+            AccountMeta::new(payer, payer == bob.pubkey()),
+            AccountMeta::new(ata, false),
+            AccountMeta::new_readonly(wallet, false),
+            AccountMeta::new_readonly(mint, false),
+            AccountMeta::new_readonly(solana_system_interface::program::ID, false),
+            AccountMeta::new_readonly(spl_token::ID, false),
+        ],
+        data: vec![],
+    };
+    let close_to_attacker = spl_token::instruction::close_account(
+        &spl_token::ID,
+        &ata,
+        &attacker.pubkey(),
+        &wallet,
+        &[],
+    )
+    .unwrap();
+    let base = vec![
+        AccountMeta::new(swig, false),
+        AccountMeta::new(wallet, false),
+        AccountMeta::new(alice.pubkey(), true),
+        AccountMeta::new(bob.pubkey(), true),
+    ];
+    let (accounts, compact) = compact_instructions(
+        wallet,
+        base,
+        vec![
+            create_with_payer(bob.pubkey()),
+            close_to_attacker,
+            create_with_payer(wallet),
+        ],
+    )
+    .unwrap();
+    let payload = compact.into_bytes().unwrap();
+    let args = SignV2Args::new(0, payload.len() as u16);
+    let ix = Instruction {
+        program_id: program_id(),
+        accounts,
+        data: [args.into_bytes().unwrap(), &payload, &[2]].concat(),
+    };
+    let bob_before = context.svm.get_account(&bob.pubkey()).unwrap().lamports;
+    let attacker_before = context
+        .svm
+        .get_account(&attacker.pubkey())
+        .map(|a| a.lamports)
+        .unwrap_or(0);
+    let message = v0::Message::try_compile(
+        &context.default_payer.pubkey(),
+        &[ix],
+        &[],
+        context.svm.latest_blockhash(),
+    )
+    .unwrap();
+    let tx = VersionedTransaction::try_new(
+        VersionedMessage::V0(message),
+        &[&context.default_payer, &alice, &bob],
+    )
+    .unwrap();
+    let err = context.svm.send_transaction(tx).unwrap_err();
+    assert_eq!(err.err, isolation_error());
+    assert_eq!(
+        context.svm.get_account(&bob.pubkey()).unwrap().lamports,
+        bob_before
+    );
+    assert_eq!(
+        context
+            .svm
+            .get_account(&attacker.pubkey())
+            .map(|a| a.lamports)
+            .unwrap_or(0),
+        attacker_before
+    );
+}
+
+#[test]
+fn sign_v2_blocks_reverse_order_steal_then_wallet_create() {
+    let mut context = setup_test_context().unwrap();
+    let alice = Keypair::new();
+    let bob = Keypair::new();
+    let attacker = Keypair::new();
+    let created = Keypair::new();
+    let (swig, _) = create_swig_ed25519(&mut context, &alice, rand::random()).unwrap();
+    let wallet =
+        Pubkey::find_program_address(&swig_wallet_address_seeds(swig.as_ref()), &program_id()).0;
+    context
+        .svm
+        .airdrop(&alice.pubkey(), 10_000_000_000)
+        .unwrap();
+    context.svm.airdrop(&bob.pubkey(), 10_000_000_000).unwrap();
+    context.svm.airdrop(&wallet, 10_000_000_000).unwrap();
+
+    let space = 10_240usize;
+    let rent = context.svm.minimum_balance_for_rent_exemption(space);
+    let program_owner = Pubkey::new_unique();
+
+    // CPI 1: Bob pays the attacker, not the new account.
+    let steal_ix =
+        solana_system_interface::instruction::transfer(&bob.pubkey(), &attacker.pubkey(), rent);
+    // CPI 2: the Swig wallet pays the same amount to create the account.
+    let create_ix = solana_system_interface::instruction::create_account(
+        &wallet,
+        &created.pubkey(),
+        rent,
+        space as u64,
+        &program_owner,
+    );
+
+    let base = vec![
+        AccountMeta::new(swig, false),
+        AccountMeta::new(wallet, false),
+        AccountMeta::new(alice.pubkey(), true),
+        AccountMeta::new(bob.pubkey(), true),
+    ];
+    let (accounts, compact) =
+        compact_instructions(wallet, base, vec![steal_ix, create_ix]).unwrap();
+    let payload = compact.into_bytes().unwrap();
+    let args = SignV2Args::new(0, payload.len() as u16);
+    let ix = Instruction {
+        program_id: program_id(),
+        accounts,
+        data: [args.into_bytes().unwrap(), &payload, &[2]].concat(),
+    };
+
+    let bob_before = context.svm.get_account(&bob.pubkey()).unwrap().lamports;
+    let message = v0::Message::try_compile(
+        &context.default_payer.pubkey(),
+        &[ix],
+        &[],
+        context.svm.latest_blockhash(),
+    )
+    .unwrap();
+    let tx = VersionedTransaction::try_new(
+        VersionedMessage::V0(message),
+        &[&context.default_payer, &alice, &bob, &created],
+    )
+    .unwrap();
+    let err = context.svm.send_transaction(tx).unwrap_err();
+    assert_eq!(err.err, isolation_error());
+    assert_eq!(
+        context.svm.get_account(&bob.pubkey()).unwrap().lamports,
+        bob_before
+    );
+}
+
+#[test]
+fn sign_v2_blocks_create_reimburse_then_steal() {
+    let mut context = setup_test_context().unwrap();
+    let alice = Keypair::new();
+    let bob = Keypair::new();
+    let attacker = Keypair::new();
+    let created = Keypair::new();
+    let (swig, _) = create_swig_ed25519(&mut context, &alice, rand::random()).unwrap();
+    let wallet =
+        Pubkey::find_program_address(&swig_wallet_address_seeds(swig.as_ref()), &program_id()).0;
+    context
+        .svm
+        .airdrop(&alice.pubkey(), 10_000_000_000)
+        .unwrap();
+    context.svm.airdrop(&bob.pubkey(), 10_000_000_000).unwrap();
+    context.svm.airdrop(&wallet, 10_000_000_000).unwrap();
+
+    let space = 10_240usize;
+    let rent = context.svm.minimum_balance_for_rent_exemption(space);
+    let program_owner = Pubkey::new_unique();
+
+    // CPI 1: Bob pays rent to create an account.
+    let create_ix = solana_system_interface::instruction::create_account(
+        &bob.pubkey(),
+        &created.pubkey(),
+        rent,
+        space as u64,
+        &program_owner,
+    );
+    // CPI 2: Wallet reimburses Bob that rent.
+    let reimburse_ix = solana_system_interface::instruction::transfer(&wallet, &bob.pubkey(), rent);
+    // CPI 3: Bob transfers the same amount to an attacker.
+    let steal_ix =
+        solana_system_interface::instruction::transfer(&bob.pubkey(), &attacker.pubkey(), rent);
+
+    let base = vec![
+        AccountMeta::new(swig, false),
+        AccountMeta::new(wallet, false),
+        AccountMeta::new(alice.pubkey(), true),
+        AccountMeta::new(bob.pubkey(), true),
+    ];
+    let (accounts, compact) =
+        compact_instructions(wallet, base, vec![create_ix, reimburse_ix, steal_ix]).unwrap();
+    let payload = compact.into_bytes().unwrap();
+    let args = SignV2Args::new(0, payload.len() as u16);
+    let ix = Instruction {
+        program_id: program_id(),
+        accounts,
+        data: [args.into_bytes().unwrap(), &payload, &[2]].concat(),
+    };
+
+    let bob_before = context.svm.get_account(&bob.pubkey()).unwrap().lamports;
+    let message = v0::Message::try_compile(
+        &context.default_payer.pubkey(),
+        &[ix],
+        &[],
+        context.svm.latest_blockhash(),
+    )
+    .unwrap();
+    let tx = VersionedTransaction::try_new(
+        VersionedMessage::V0(message),
+        &[&context.default_payer, &alice, &bob, &created],
+    )
+    .unwrap();
+    let err = context.svm.send_transaction(tx).unwrap_err();
+    assert_eq!(err.err, isolation_error());
+    assert_eq!(
+        context.svm.get_account(&bob.pubkey()).unwrap().lamports,
+        bob_before
+    );
+}
+
+#[test]
+fn sign_v2_blocks_reimburse_create_then_steal() {
+    let mut context = setup_test_context().unwrap();
+    let alice = Keypair::new();
+    let bob = Keypair::new();
+    let attacker = Keypair::new();
+    let created = Keypair::new();
+    let (swig, _) = create_swig_ed25519(&mut context, &alice, rand::random()).unwrap();
+    let wallet =
+        Pubkey::find_program_address(&swig_wallet_address_seeds(swig.as_ref()), &program_id()).0;
+    context
+        .svm
+        .airdrop(&alice.pubkey(), 10_000_000_000)
+        .unwrap();
+    context.svm.airdrop(&bob.pubkey(), 10_000_000_000).unwrap();
+    context.svm.airdrop(&wallet, 10_000_000_000).unwrap();
+
+    let space = 10_240usize;
+    let rent = context.svm.minimum_balance_for_rent_exemption(space);
+    let program_owner = Pubkey::new_unique();
+
+    // CPI 1: Wallet pays Bob `rent` (surplus above Bob's initial balance).
+    let prefund_bob_ix =
+        solana_system_interface::instruction::transfer(&wallet, &bob.pubkey(), rent);
+    // CPI 2: Bob uses that surplus to create an account (0 personal SOL spent).
+    let create_ix = solana_system_interface::instruction::create_account(
+        &bob.pubkey(),
+        &created.pubkey(),
+        rent,
+        space as u64,
+        &program_owner,
+    );
+    // CPI 3: Bob transfers `rent` of personal SOL to attacker.
+    let steal_ix =
+        solana_system_interface::instruction::transfer(&bob.pubkey(), &attacker.pubkey(), rent);
+
+    let base = vec![
+        AccountMeta::new(swig, false),
+        AccountMeta::new(wallet, false),
+        AccountMeta::new(alice.pubkey(), true),
+        AccountMeta::new(bob.pubkey(), true),
+    ];
+    let (accounts, compact) =
+        compact_instructions(wallet, base, vec![prefund_bob_ix, create_ix, steal_ix]).unwrap();
+    let payload = compact.into_bytes().unwrap();
+    let args = SignV2Args::new(0, payload.len() as u16);
+    let ix = Instruction {
+        program_id: program_id(),
+        accounts,
+        data: [args.into_bytes().unwrap(), &payload, &[2]].concat(),
+    };
+
+    let bob_before = context.svm.get_account(&bob.pubkey()).unwrap().lamports;
+    let message = v0::Message::try_compile(
+        &context.default_payer.pubkey(),
+        &[ix],
+        &[],
+        context.svm.latest_blockhash(),
+    )
+    .unwrap();
+    let tx = VersionedTransaction::try_new(
+        VersionedMessage::V0(message),
+        &[&context.default_payer, &alice, &bob, &created],
+    )
+    .unwrap();
+    let err = context.svm.send_transaction(tx).unwrap_err();
+    assert_eq!(err.err, isolation_error());
+    assert_eq!(
+        context.svm.get_account(&bob.pubkey()).unwrap().lamports,
+        bob_before
+    );
+}
+
+#[test]
+fn sign_v2_rejects_single_cpi_creation_above_10kib() {
+    let mut context = setup_test_context().unwrap();
+    let alice = Keypair::new();
+    let created = Keypair::new();
+    let (swig, _) = create_swig_ed25519(&mut context, &alice, rand::random()).unwrap();
+    context
+        .svm
+        .airdrop(&alice.pubkey(), 10_000_000_000)
+        .unwrap();
+    let wallet =
+        Pubkey::find_program_address(&swig_wallet_address_seeds(swig.as_ref()), &program_id()).0;
+
+    // A single CPI allocating > 10 KiB is rejected by Solana's runtime
+    // (`InvalidRealloc`), matching `MAX_CREATION_ACCOUNT_DATA_DELTA`.
+    let space = 10_241usize;
+    let rent = context.svm.minimum_balance_for_rent_exemption(space);
+    let program_owner = Pubkey::new_unique();
+    let inner = solana_system_interface::instruction::create_account(
+        &alice.pubkey(),
+        &created.pubkey(),
+        rent,
+        space as u64,
+        &program_owner,
+    );
+
+    let base = vec![
+        AccountMeta::new(swig, false),
+        AccountMeta::new(wallet, false),
+        AccountMeta::new(alice.pubkey(), true),
+    ];
+    let (accounts, compact) = compact_instructions(wallet, base, vec![inner]).unwrap();
+    let payload = compact.into_bytes().unwrap();
+    let args = SignV2Args::new(0, payload.len() as u16);
+    let ix = Instruction {
+        program_id: program_id(),
+        accounts,
+        data: [args.into_bytes().unwrap(), &payload, &[2]].concat(),
+    };
+
+    let before = context.svm.get_account(&alice.pubkey()).unwrap().lamports;
+    let message = v0::Message::try_compile(
+        &context.default_payer.pubkey(),
+        &[ix],
+        &[],
+        context.svm.latest_blockhash(),
+    )
+    .unwrap();
+    let tx = VersionedTransaction::try_new(
+        VersionedMessage::V0(message),
+        &[&context.default_payer, &alice, &created],
+    )
+    .unwrap();
+    let err = context.svm.send_transaction(tx).unwrap_err();
+    assert_eq!(
+        err.err,
+        solana_sdk::transaction::TransactionError::InstructionError(
+            0,
+            solana_sdk::instruction::InstructionError::InvalidRealloc,
+        )
+    );
+    assert_eq!(
+        context.svm.get_account(&alice.pubkey()).unwrap().lamports,
+        before
+    );
+}
+
+#[test]
+fn sign_v2_allows_split_transfer_and_allocate_assign_creation() {
+    let mut context = setup_test_context().unwrap();
+    let alice = Keypair::new();
+    let created = Keypair::new();
+    let (swig, _) = create_swig_ed25519(&mut context, &alice, rand::random()).unwrap();
+    context
+        .svm
+        .airdrop(&alice.pubkey(), 10_000_000_000)
+        .unwrap();
+    let wallet =
+        Pubkey::find_program_address(&swig_wallet_address_seeds(swig.as_ref()), &program_id()).0;
+
+    let space = 165usize;
+    let rent = context.svm.minimum_balance_for_rent_exemption(space);
+    let program_owner = Pubkey::new_unique();
+    let transfer_ix =
+        solana_system_interface::instruction::transfer(&alice.pubkey(), &created.pubkey(), rent);
+    let allocate_ix =
+        solana_system_interface::instruction::allocate(&created.pubkey(), space as u64);
+    let assign_ix = solana_system_interface::instruction::assign(&created.pubkey(), &program_owner);
+
+    let base = vec![
+        AccountMeta::new(swig, false),
+        AccountMeta::new(wallet, false),
+        AccountMeta::new(alice.pubkey(), true),
+    ];
+    let (accounts, compact) =
+        compact_instructions(wallet, base, vec![transfer_ix, allocate_ix, assign_ix]).unwrap();
+    let payload = compact.into_bytes().unwrap();
+    let args = SignV2Args::new(0, payload.len() as u16);
+    let ix = Instruction {
+        program_id: program_id(),
+        accounts,
+        data: [args.into_bytes().unwrap(), &payload, &[2]].concat(),
+    };
+
+    let before = context.svm.get_account(&alice.pubkey()).unwrap().lamports;
+    let message = v0::Message::try_compile(
+        &context.default_payer.pubkey(),
+        &[ix],
+        &[],
+        context.svm.latest_blockhash(),
+    )
+    .unwrap();
+    let tx = VersionedTransaction::try_new(
+        VersionedMessage::V0(message),
+        &[&context.default_payer, &alice, &created],
+    )
+    .unwrap();
+    context
+        .svm
+        .send_transaction(tx)
+        .expect("split Transfer + Allocate + Assign creation should succeed");
+    assert_eq!(
+        before - context.svm.get_account(&alice.pubkey()).unwrap().lamports,
+        rent
+    );
+}
+
+#[test]
+fn sign_v2_blocks_prefunded_split_transfer_excess_rent() {
+    let mut context = setup_test_context().unwrap();
+    let alice = Keypair::new();
+    let created = Keypair::new();
+    let (swig, _) = create_swig_ed25519(&mut context, &alice, rand::random()).unwrap();
+    context
+        .svm
+        .airdrop(&alice.pubkey(), 10_000_000_000)
+        .unwrap();
+    let wallet =
+        Pubkey::find_program_address(&swig_wallet_address_seeds(swig.as_ref()), &program_id()).0;
+
+    let space = 165usize;
+    let rent = context.svm.minimum_balance_for_rent_exemption(space);
+    let prefund = rent / 2;
+    context.svm.airdrop(&created.pubkey(), prefund).unwrap();
+
+    // Transferring full `rent` to an already prefunded account exceeds the
+    // remaining rent deficit (`rent - prefund`) and must be rejected.
+    let program_owner = Pubkey::new_unique();
+    let transfer_ix =
+        solana_system_interface::instruction::transfer(&alice.pubkey(), &created.pubkey(), rent);
+    let allocate_ix =
+        solana_system_interface::instruction::allocate(&created.pubkey(), space as u64);
+    let assign_ix = solana_system_interface::instruction::assign(&created.pubkey(), &program_owner);
+
+    let base = vec![
+        AccountMeta::new(swig, false),
+        AccountMeta::new(wallet, false),
+        AccountMeta::new(alice.pubkey(), true),
+    ];
+    let (accounts, compact) =
+        compact_instructions(wallet, base, vec![transfer_ix, allocate_ix, assign_ix]).unwrap();
+    let payload = compact.into_bytes().unwrap();
+    let args = SignV2Args::new(0, payload.len() as u16);
+    let ix = Instruction {
+        program_id: program_id(),
+        accounts,
+        data: [args.into_bytes().unwrap(), &payload, &[2]].concat(),
+    };
+
+    let before = context.svm.get_account(&alice.pubkey()).unwrap().lamports;
+    let message = v0::Message::try_compile(
+        &context.default_payer.pubkey(),
+        &[ix],
+        &[],
+        context.svm.latest_blockhash(),
+    )
+    .unwrap();
+    let tx = VersionedTransaction::try_new(
+        VersionedMessage::V0(message),
+        &[&context.default_payer, &alice, &created],
+    )
+    .unwrap();
+    let err = context.svm.send_transaction(tx).unwrap_err();
+    assert_eq!(err.err, isolation_error());
+    assert_eq!(
+        context.svm.get_account(&alice.pubkey()).unwrap().lamports,
+        before
+    );
+}
+
+#[test]
+fn sign_v2_caps_prefunded_nonsigner_split_creation_at_rent_deficit() {
+    for excess in [false, true] {
+        let mut context = setup_test_context().unwrap();
+        let alice = Keypair::new();
+        let owner = Keypair::new();
+        let (swig, _) = create_swig_ed25519(&mut context, &alice, rand::random()).unwrap();
+        context
+            .svm
+            .airdrop(&alice.pubkey(), 10_000_000_000)
+            .unwrap();
+        let wallet =
+            Pubkey::find_program_address(&swig_wallet_address_seeds(swig.as_ref()), &program_id())
+                .0;
+        let mint = setup_mint(&mut context.svm, &context.default_payer).unwrap();
+        let ata_program = Pubkey::from_str_const("ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL");
+        let ata = Pubkey::find_program_address(
+            &[
+                owner.pubkey().as_ref(),
+                spl_token::ID.as_ref(),
+                mint.as_ref(),
+            ],
+            &ata_program,
+        )
+        .0;
+        let rent = context
+            .svm
+            .minimum_balance_for_rent_exemption(spl_token::state::Account::LEN);
+        let prefund = rent / 2;
+        context.svm.airdrop(&ata, prefund).unwrap();
+
+        // This ATA is a PDA, not an outer signer, so creation enters the rent snapshot.
+        let amount = if excess { rent } else { rent - prefund };
+        let transfer_ix =
+            solana_system_interface::instruction::transfer(&alice.pubkey(), &ata, amount);
+        let create_ix = Instruction {
+            program_id: ata_program,
+            accounts: vec![
+                AccountMeta::new(alice.pubkey(), true),
+                AccountMeta::new(ata, false),
+                AccountMeta::new_readonly(owner.pubkey(), false),
+                AccountMeta::new_readonly(mint, false),
+                AccountMeta::new_readonly(solana_system_interface::program::ID, false),
+                AccountMeta::new_readonly(spl_token::ID, false),
+            ],
+            data: vec![],
+        };
+        let base = vec![
+            AccountMeta::new(swig, false),
+            AccountMeta::new(wallet, false),
+            AccountMeta::new(alice.pubkey(), true),
+        ];
+        let (accounts, compact) =
+            compact_instructions(wallet, base, vec![transfer_ix, create_ix]).unwrap();
+        let payload = compact.into_bytes().unwrap();
+        let args = SignV2Args::new(0, payload.len() as u16);
+        let ix = Instruction {
+            program_id: program_id(),
+            accounts,
+            data: [args.into_bytes().unwrap(), &payload, &[2]].concat(),
+        };
+        let before = context.svm.get_account(&alice.pubkey()).unwrap().lamports;
+        let message = v0::Message::try_compile(
+            &context.default_payer.pubkey(),
+            &[ix],
+            &[],
+            context.svm.latest_blockhash(),
+        )
+        .unwrap();
+        let tx = VersionedTransaction::try_new(
+            VersionedMessage::V0(message),
+            &[&context.default_payer, &alice],
+        )
+        .unwrap();
+        if excess {
+            let err = context.svm.send_transaction(tx).unwrap_err();
+            assert_eq!(err.err, isolation_error());
+            assert_eq!(context.svm.get_account(&ata).unwrap().lamports, prefund);
+            assert_eq!(
+                context.svm.get_account(&alice.pubkey()).unwrap().lamports,
+                before
+            );
+        } else {
+            context.svm.send_transaction(tx).unwrap();
+            assert_eq!(context.svm.get_account(&ata).unwrap().owner, spl_token::ID);
+            assert_eq!(
+                before - context.svm.get_account(&alice.pubkey()).unwrap().lamports,
+                amount
+            );
+        }
+    }
+}

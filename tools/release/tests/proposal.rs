@@ -2,11 +2,7 @@ use anyhow::Result;
 use solana_loader_v3_interface::instruction::{
     self as bpf_loader_upgradeable, UpgradeableLoaderInstruction,
 };
-use solana_sdk::{
-    hash::Hash,
-    pubkey::Pubkey,
-    signature::{Keypair, Signer},
-};
+use solana_sdk::{hash::Hash, pubkey::Pubkey, signature::Signer};
 use squads_multisig::{
     anchor_lang::{AnchorDeserialize, AnchorSerialize},
     pda::{get_proposal_pda, get_transaction_pda, get_vault_pda},
@@ -15,6 +11,7 @@ use squads_multisig::{
     },
     vault_transaction::VaultTransactionMessageExt,
 };
+use swig_release::signer::ReleaseSigner;
 use swig_release::{
     config::ReleaseConfig,
     proposal::build_proposal,
@@ -31,7 +28,7 @@ fn proposal_atomically_hands_off_and_creates_active_upgrade_without_voting() -> 
         vault_index: 7,
         program: Pubkey::new_unique(),
     };
-    let proposer = Keypair::new();
+    let proposer = ReleaseSigner::generate()?;
     let buffer = Pubkey::new_unique();
     let vault = get_vault_pda(
         &config.multisig,

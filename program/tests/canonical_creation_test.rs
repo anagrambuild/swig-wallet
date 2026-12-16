@@ -158,3 +158,38 @@ fn creation_rejects_wrong_supplied_bump_at_canonical_address_without_mutation() 
     let ix = create_instruction(canonical, alternate_bump, &root, id);
     assert_rejected_unchanged(&mut context, &root, ix, SwigError::InvalidSeedSwigAccount);
 }
+
+#[test]
+fn creation_rejects_valid_noncanonical_wallet_without_mutation() {
+    let (mut context, root) = creation_context();
+    let id = [43; 32];
+    let (config, bump) = Pubkey::find_program_address(&swig_account_seeds(&id), &program_id());
+    let (_, canonical) =
+        Pubkey::find_program_address(&swig_wallet_address_seeds(config.as_ref()), &program_id());
+    let (wallet, wallet_bump) = (0..canonical)
+        .rev()
+        .find_map(|bump| {
+            Pubkey::create_program_address(
+                &swig_state::swig::swig_wallet_address_seeds_with_bump(config.as_ref(), &[bump]),
+                &program_id(),
+            )
+            .ok()
+            .map(|key| (key, bump))
+        })
+        .unwrap();
+    let ix = CreateInstruction::new(
+        config,
+        bump,
+        root.pubkey(),
+        wallet,
+        wallet_bump,
+        AuthorityConfig {
+            authority_type: AuthorityType::Ed25519,
+            authority: root.pubkey().as_ref(),
+        },
+        vec![ClientAction::All(All {})],
+        id,
+    )
+    .unwrap();
+    assert_rejected_unchanged(&mut context, &root, ix, SwigError::InvalidSeedSwigAccount);
+}
