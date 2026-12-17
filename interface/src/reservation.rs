@@ -6,16 +6,19 @@ use solana_sdk::{
     pubkey::Pubkey,
 };
 use swig_state::{
-    authority::AuthorityType,
-    reservation::{canonical_public_key, validate_package, DOMAIN, HEADER_LEN},
+    authority::{programexec::ProgramExecAuthority, AuthorityType},
+    reservation::{
+        canonical_public_key, validate_package, validate_program_exec_identity, DOMAIN, HEADER_LEN,
+    },
     swig::swig_wallet_address_seeds,
+    Transmutable,
 };
 
 #[derive(Debug, thiserror::Error)]
 pub enum ReservationError {
-    #[error("reservation V1 requires a direct Ed25519, secp256k1, or secp256r1 owner")]
+    #[error("reservation V1 requires an Ed25519, secp256k1, secp256r1, or ProgramExec owner")]
     UnsupportedAuthority,
-    #[error("invalid public key for the reservation owner type")]
+    #[error("invalid public key or ProgramExec authority for the reservation owner type")]
     InvalidPublicKey,
     #[error("invalid reservation V1 package")]
     InvalidPackage,
@@ -62,7 +65,10 @@ impl ReservationV1 {
     /// SEC1 keys may be compressed (33 bytes) or
     /// uncompressed (65 bytes); k1 also accepts the existing SDK's raw 64-byte
     /// representation. Both curves are validated and encoded as compressed
-    /// SEC1.
+    /// SEC1. A ProgramExec owner is the 80-byte `ProgramExecAuthority` layout
+    /// from `ProgramExecAuthority::create_authority_data`, used unchanged: the
+    /// program cannot be Swig or the System program, and the padding and the
+    /// prefix bytes past the prefix length must be zero.
     pub fn new(
         program_id: Pubkey,
         authority_type: AuthorityType,
@@ -72,11 +78,19 @@ impl ReservationV1 {
         let identity_len = match authority_type {
             AuthorityType::Ed25519 => 32,
             AuthorityType::Secp256k1 | AuthorityType::Secp256r1 => 33,
+            AuthorityType::ProgramExec => ProgramExecAuthority::LEN,
             _ => return Err(ReservationError::UnsupportedAuthority),
         };
-        let canonical = canonical_public_key(authority_type, public_key)
-            .map_err(|_| ReservationError::InvalidPublicKey)?;
-        let public_key = &canonical[..identity_len];
+        let canonical = if authority_type == AuthorityType::ProgramExec {
+            validate_program_exec_identity(public_key, &program_id.to_bytes())
+                .map_err(|_| ReservationError::InvalidPublicKey)?;
+            public_key.to_vec()
+        } else {
+            canonical_public_key(authority_type, public_key)
+                .map_err(|_| ReservationError::InvalidPublicKey)?[..identity_len]
+                .to_vec()
+        };
+        let public_key = canonical.as_slice();
         let salt = match address_options {
             ReservationAddressOptions::AccountIndex(index) => {
                 let mut salt = [0; 32];

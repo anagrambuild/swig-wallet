@@ -13,8 +13,11 @@ use openssl::{
 };
 use solana_compute_budget_interface::ComputeBudgetInstruction;
 use solana_sdk::{
-    instruction::{Instruction, InstructionError},
+    account::Account,
+    hash::hashv,
+    instruction::{AccountMeta, Instruction, InstructionError},
     message::{v0, VersionedMessage},
+    pubkey,
     pubkey::Pubkey,
     signature::Keypair,
     signer::Signer,
@@ -27,10 +30,11 @@ use swig_interface::{
 };
 use swig_state::{
     action::all::All,
-    authority::AuthorityType,
+    authority::{programexec::ProgramExecAuthority, AuthorityType},
     reservation::{DOMAIN, HEADER_LEN},
     swig::{swig_account_seeds, swig_wallet_address_seeds, Swig, SwigWithRoles},
     tail::{config_seed_prefix, TAIL_HEADER_LEN},
+    Transmutable,
 };
 
 fn send(
@@ -1178,4 +1182,291 @@ fn reservation_recovers_config_owned_tokens_and_closes_their_accounts() {
     );
     send(&mut context, &[close], &[&owner]).unwrap();
     assert!(context.svm.get_account(&source).is_none());
+}
+
+// Matches the declared ID and valid discriminator in test-program-authority.
+const TEST_PROGRAM_ID: Pubkey = pubkey!("BXAu5ZWHnGun2XZjUZ9nqwiZ5dNVmofPGYdMC4rx4qLV");
+const TEST_PROGRAM_PATH: &str = "../target/deploy/test_program_authority.so";
+const VALID_DISCRIMINATOR: [u8; 8] = [1, 2, 3, 4, 5, 6, 7, 8];
+
+fn program_exec_reservation(program: Pubkey, prefix: &[u8]) -> ReservationV1 {
+    ReservationV1::new(
+        program_id(),
+        AuthorityType::ProgramExec,
+        &ProgramExecAuthority::create_authority_data(&program.to_bytes(), prefix),
+        ReservationAddressOptions::default(),
+    )
+    .unwrap()
+}
+
+/// Builds an activation from raw package bytes, deriving the accounts the
+/// way the program does so only package validation can refuse it.
+fn raw_activation(package: &[u8], payer: Pubkey) -> (Instruction, Pubkey, Pubkey) {
+    let commitment = hashv(&[DOMAIN, package]).to_bytes();
+    let swig = Pubkey::find_program_address(&[DOMAIN, &commitment], &program_id()).0;
+    let wallet =
+        Pubkey::find_program_address(&swig_wallet_address_seeds(swig.as_ref()), &program_id()).0;
+    let mut data = 24u16.to_le_bytes().to_vec();
+    data.extend_from_slice(package);
+    let instruction = Instruction {
+        program_id: program_id(),
+        accounts: vec![
+            AccountMeta::new(swig, false),
+            AccountMeta::new(payer, true),
+            AccountMeta::new(wallet, false),
+            AccountMeta::new_readonly(solana_system_interface::program::ID, false),
+        ],
+        data,
+    };
+    (instruction, swig, wallet)
+}
+
+#[test]
+fn reservation_activates_program_exec_owner_and_signs_with_it() {
+    let mut context = setup_test_context().unwrap();
+    let program_data = std::fs::read(TEST_PROGRAM_PATH).unwrap();
+    context.svm.add_program(TEST_PROGRAM_ID, &program_data);
+    let identity = ProgramExecAuthority::create_authority_data(
+        &TEST_PROGRAM_ID.to_bytes(),
+        &VALID_DISCRIMINATOR,
+    );
+    let reservation = program_exec_reservation(TEST_PROGRAM_ID, &VALID_DISCRIMINATOR);
+    assert_eq!(
+        reservation.package_bytes.len(),
+        HEADER_LEN + ProgramExecAuthority::LEN
+    );
+    assert_eq!(reservation.package_bytes[65..67], 7u16.to_le_bytes());
+    assert_eq!(reservation.package_bytes[HEADER_LEN..], identity);
+
+    // The address is the documented derivation, known before any account exists.
+    let addresses = reservation.addresses().unwrap();
+    let commitment = hashv(&[DOMAIN, &reservation.package_bytes]).to_bytes();
+    let swig = Pubkey::find_program_address(&[DOMAIN, &commitment], &program_id()).0;
+    let wallet =
+        Pubkey::find_program_address(&swig_wallet_address_seeds(swig.as_ref()), &program_id()).0;
+    assert_eq!(addresses.commitment, commitment);
+    assert_eq!(addresses.swig_address, swig);
+    assert_eq!(addresses.wallet_address, wallet);
+    assert!(context.svm.get_account(&swig).is_none());
+    context.svm.airdrop(&wallet, 5_000_000).unwrap();
+
+    let (create, _) = reservation
+        .create_instruction(context.default_payer.pubkey())
+        .unwrap();
+    let receipt = send(&mut context, std::slice::from_ref(&create), &[]).unwrap();
+    println!(
+        "reservation ProgramExec activation CU: {}",
+        receipt.compute_units_consumed
+    );
+    let account = context.svm.get_account(&swig).unwrap();
+    let wallet_account = context.svm.get_account(&wallet).unwrap();
+    assert_eq!(account.owner, program_id());
+    assert_eq!(wallet_account.lamports, 5_000_000);
+    let stored = SwigWithRoles::from_bytes(&account.data).unwrap();
+    assert_eq!(stored.state.id, commitment);
+    assert_eq!(stored.state.roles, 1);
+    assert_eq!(stored.state.role_counter, 1);
+    assert_eq!(
+        config_seed_prefix::read(Swig::split_parts(&account.data).unwrap().tail).unwrap(),
+        b"rsv"
+    );
+    let role = stored.get_role(0).unwrap().unwrap();
+    assert_eq!(role.authority.authority_type(), AuthorityType::ProgramExec);
+    assert_eq!(role.authority.identity().unwrap(), VALID_DISCRIMINATOR);
+    let mut expected =
+        ProgramExecAuthority::new(TEST_PROGRAM_ID.to_bytes(), VALID_DISCRIMINATOR.len() as u8);
+    expected.instruction_prefix[..VALID_DISCRIMINATOR.len()].copy_from_slice(&VALID_DISCRIMINATOR);
+    assert_eq!(
+        role.authority
+            .as_any()
+            .downcast_ref::<ProgramExecAuthority>()
+            .unwrap(),
+        &expected
+    );
+    assert!(role.get_action::<All>(&[]).unwrap().is_some());
+
+    // A retry of the same activation succeeds and changes nothing.
+    send(&mut context, std::slice::from_ref(&create), &[]).unwrap();
+    assert_eq!(context.svm.get_account(&swig).unwrap(), account);
+    assert_eq!(context.svm.get_account(&wallet).unwrap(), wallet_account);
+
+    // The committed program operates the wallet through role zero.
+    let state = Keypair::new();
+    context
+        .svm
+        .set_account(
+            state.pubkey(),
+            Account {
+                lamports: 1_000_000,
+                data: vec![0],
+                owner: TEST_PROGRAM_ID,
+                executable: false,
+                rent_epoch: 0,
+            },
+        )
+        .unwrap();
+    let recipient = Pubkey::new_unique();
+    let preceding = Instruction {
+        program_id: TEST_PROGRAM_ID,
+        accounts: vec![
+            AccountMeta::new_readonly(swig, false),
+            AccountMeta::new_readonly(wallet, false),
+            AccountMeta::new_readonly(state.pubkey(), false),
+            AccountMeta::new_readonly(program_id(), false),
+        ],
+        data: VALID_DISCRIMINATOR.to_vec(),
+    };
+    let transfer = solana_system_interface::instruction::transfer(&wallet, &recipient, 1_000_000);
+    let instructions = SignV2Instruction::new_program_exec(
+        swig,
+        wallet,
+        context.default_payer.pubkey(),
+        preceding,
+        transfer,
+        0,
+    )
+    .unwrap();
+    send(&mut context, &instructions, &[]).unwrap();
+    assert_eq!(
+        context.svm.get_account(&recipient).unwrap().lamports,
+        1_000_000
+    );
+    assert_eq!(
+        context.svm.get_account(&wallet).unwrap().lamports,
+        4_000_000
+    );
+}
+
+#[test]
+fn reservation_program_exec_address_refuses_every_other_authority() {
+    let mut context = setup_test_context().unwrap();
+    let payer = Keypair::new();
+    context.svm.airdrop(&payer.pubkey(), 20_000_000).unwrap();
+    let reservation = program_exec_reservation(TEST_PROGRAM_ID, &VALID_DISCRIMINATOR);
+    let (create, addresses) = reservation.create_instruction(payer.pubkey()).unwrap();
+    context
+        .svm
+        .airdrop(&addresses.swig_address, 1_000_000)
+        .unwrap();
+    context
+        .svm
+        .airdrop(&addresses.wallet_address, 1_000_000)
+        .unwrap();
+
+    let key_owner = Keypair::new_from_array([73; 32]);
+    let others = [
+        // Another program with the same prefix.
+        program_exec_reservation(Pubkey::new_from_array([74; 32]), &VALID_DISCRIMINATOR),
+        // The same program with a different prefix.
+        program_exec_reservation(TEST_PROGRAM_ID, &[1, 2, 3, 4, 5, 6, 7, 9]),
+        // The same prefix bytes with a shorter prefix length.
+        program_exec_reservation(TEST_PROGRAM_ID, &VALID_DISCRIMINATOR[..7]),
+        // The same program with no prefix.
+        program_exec_reservation(TEST_PROGRAM_ID, &[]),
+        // A key authority, for each direct owner type.
+        ed_reservation(&key_owner),
+        ReservationV1::new(
+            program_id(),
+            AuthorityType::Ed25519,
+            TEST_PROGRAM_ID.as_ref(),
+            ReservationAddressOptions::default(),
+        )
+        .unwrap(),
+    ];
+    for activated in [false, true] {
+        let before = [
+            payer.pubkey(),
+            addresses.swig_address,
+            addresses.wallet_address,
+        ]
+        .map(|key| (key, context.svm.get_account(&key).unwrap()));
+        for other in &others {
+            assert_ne!(
+                other.addresses().unwrap().swig_address,
+                addresses.swig_address
+            );
+            // Another valid package, sent to the committed reservation's accounts.
+            let (mut ix, _) = other.create_instruction(payer.pubkey()).unwrap();
+            ix.accounts = create.accounts.clone();
+            assert_eq!(
+                send(&mut context, &[ix], &[&payer]).unwrap_err(),
+                TransactionError::InstructionError(
+                    1,
+                    InstructionError::Custom(SwigError::InvalidSeedSwigAccount as u32),
+                )
+            );
+            for (key, account) in &before {
+                assert_eq!(&context.svm.get_account(key).unwrap(), account);
+            }
+        }
+        if !activated {
+            send(&mut context, std::slice::from_ref(&create), &[&payer]).unwrap();
+            let stored = context.svm.get_account(&addresses.swig_address).unwrap();
+            let swig = SwigWithRoles::from_bytes(&stored.data).unwrap();
+            let role = swig.get_role(0).unwrap().unwrap();
+            assert_eq!(role.authority.authority_type(), AuthorityType::ProgramExec);
+        }
+    }
+}
+
+#[test]
+fn reservation_rejects_noncanonical_program_exec_owners_on_chain() {
+    let mut context = setup_test_context().unwrap();
+    let mut header = vec![1];
+    header.extend_from_slice(program_id().as_ref());
+    header.extend_from_slice(&[0; 32]);
+    header.extend_from_slice(&7u16.to_le_bytes());
+    let canonical = ProgramExecAuthority::create_authority_data(
+        &TEST_PROGRAM_ID.to_bytes(),
+        &VALID_DISCRIMINATOR,
+    );
+
+    let mut identities = Vec::new();
+    for program in [program_id(), solana_system_interface::program::ID] {
+        let mut identity = canonical.clone();
+        identity[..32].copy_from_slice(program.as_ref());
+        identities.push(identity);
+    }
+    for prefix_len in [41, 80, 255] {
+        let mut identity = canonical.clone();
+        identity[32] = prefix_len;
+        identities.push(identity);
+    }
+    // Padding, and every prefix byte past the prefix length, must be zero.
+    for offset in (33..40).chain(48..80) {
+        let mut identity = canonical.clone();
+        identity[offset] = 1;
+        identities.push(identity);
+    }
+    let mut short = canonical.clone();
+    short.pop();
+    let mut long = canonical.clone();
+    long.push(0);
+    identities.extend([short, long]);
+
+    for identity in identities {
+        let mut package = header.clone();
+        package.extend_from_slice(&identity);
+        assert!(ReservationV1::from_bytes(&package, program_id()).is_err());
+        let (ix, swig, wallet) = raw_activation(&package, context.default_payer.pubkey());
+        assert_eq!(
+            send(&mut context, &[ix], &[]).unwrap_err(),
+            TransactionError::InstructionError(1, InstructionError::InvalidInstructionData)
+        );
+        assert!(context.svm.get_account(&swig).is_none());
+        assert!(context.svm.get_account(&wallet).is_none());
+    }
+
+    // The canonical encoding of the same owner activates through the same path,
+    // including a full 40-byte prefix.
+    for prefix in [&VALID_DISCRIMINATOR[..], &[0xab; 40][..]] {
+        let mut package = header.clone();
+        package.extend_from_slice(&ProgramExecAuthority::create_authority_data(
+            &TEST_PROGRAM_ID.to_bytes(),
+            prefix,
+        ));
+        let (ix, swig, _) = raw_activation(&package, context.default_payer.pubkey());
+        send(&mut context, &[ix], &[]).unwrap();
+        assert_eq!(context.svm.get_account(&swig).unwrap().owner, program_id());
+    }
 }

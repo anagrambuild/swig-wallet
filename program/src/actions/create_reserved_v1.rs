@@ -35,9 +35,9 @@ pub fn create_reserved_v1(ctx: Context<CreateReservedV1Accounts>, data: &[u8]) -
     //   [1..33]  program ID (32 bytes)
     //   [33..65] salt (32 bytes)
     //   [65..67] authority type (u16 LE)
-    // The initial public key follows at [67..]: 32 bytes for Ed25519,
-    // or 33 bytes for compressed k1/r1.
-    // Hashing the header with that public key binds this address to the same
+    // The initial authority follows at [67..]: 32 bytes for Ed25519,
+    // 33 bytes for compressed k1/r1, or the 80-byte ProgramExec layout.
+    // Hashing the header with that authority binds this address to the same
     // authority installed as role zero below.
     let commitment =
         solana_sha256_hasher::hashv(&[DOMAIN, reservation_header, initial_authority]).to_bytes();

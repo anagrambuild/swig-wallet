@@ -4,9 +4,12 @@ use openssl::{
     nid::Nid,
 };
 use serde::Deserialize;
-use solana_sdk::{pubkey, pubkey::Pubkey};
+use solana_sdk::{hash::hashv, pubkey, pubkey::Pubkey};
 use swig_interface::reservation::{ReservationAddressOptions, ReservationError, ReservationV1};
-use swig_state::{authority::AuthorityType, swig::swig_account_seeds};
+use swig_state::{
+    authority::{programexec::ProgramExecAuthority, AuthorityType},
+    swig::{swig_account_seeds, swig_wallet_address_seeds},
+};
 
 const PROGRAM: Pubkey = pubkey!("swigypWHEksbC64pWKwah1WTeh9JXwx8H1rJHLdbQMB");
 const ED_KEY: [u8; 32] = [
@@ -211,7 +214,6 @@ fn unsupported_owners_and_invalid_keys_are_rejected() -> Result<(), Box<dyn std:
         AuthorityType::Ed25519Session,
         AuthorityType::Secp256k1Session,
         AuthorityType::Secp256r1Session,
-        AuthorityType::ProgramExec,
         AuthorityType::ProgramExecSession,
     ] {
         assert!(matches!(
@@ -366,5 +368,101 @@ fn activation_builder_matches_idl_account_contract_and_validates_public_bytes(
         malformed.addresses(),
         Err(ReservationError::InvalidPackage)
     ));
+    Ok(())
+}
+
+#[test]
+fn program_exec_owners_have_exact_bytes_addresses_and_canonical_encoding(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let owner_program = pubkey!("BXAu5ZWHnGun2XZjUZ9nqwiZ5dNVmofPGYdMC4rx4qLV");
+    let prefix = [1, 2, 3, 4, 5, 6, 7, 8];
+    let identity = ProgramExecAuthority::create_authority_data(&owner_program.to_bytes(), &prefix);
+    assert_eq!(identity.len(), 80);
+    let salt = [5; 32];
+    let reservation = ReservationV1::new(
+        PROGRAM,
+        AuthorityType::ProgramExec,
+        &identity,
+        ReservationAddressOptions::Salt(salt),
+    )?;
+    let mut expected = vec![1];
+    expected.extend_from_slice(PROGRAM.as_ref());
+    expected.extend_from_slice(&salt);
+    expected.extend_from_slice(&7u16.to_le_bytes());
+    expected.extend_from_slice(&identity);
+    assert_eq!(reservation.package_bytes, expected);
+    assert_eq!(reservation.package_bytes.len(), 147);
+    assert_eq!(ReservationV1::from_bytes(&expected, PROGRAM)?, reservation);
+
+    let addresses = reservation.addresses()?;
+    let commitment = hashv(&[b"rsv", &expected]).to_bytes();
+    let (config, config_bump) = Pubkey::find_program_address(&[b"rsv", &commitment], &PROGRAM);
+    let (wallet, wallet_bump) =
+        Pubkey::find_program_address(&swig_wallet_address_seeds(config.as_ref()), &PROGRAM);
+    assert_eq!(addresses.commitment, commitment);
+    assert_eq!(
+        (addresses.swig_address, addresses.swig_bump),
+        (config, config_bump)
+    );
+    assert_eq!(
+        (addresses.wallet_address, addresses.wallet_bump),
+        (wallet, wallet_bump)
+    );
+
+    // Each part of the program owner moves the address.
+    for other in [
+        ProgramExecAuthority::create_authority_data(&[9; 32], &prefix),
+        ProgramExecAuthority::create_authority_data(&owner_program.to_bytes(), &prefix[..7]),
+        ProgramExecAuthority::create_authority_data(&owner_program.to_bytes(), &[]),
+        ProgramExecAuthority::create_authority_data(&owner_program.to_bytes(), &[0xab; 40]),
+    ] {
+        let other = ReservationV1::new(
+            PROGRAM,
+            AuthorityType::ProgramExec,
+            &other,
+            ReservationAddressOptions::Salt(salt),
+        )?;
+        assert_ne!(other.addresses()?.wallet_address, addresses.wallet_address);
+    }
+
+    // Non-canonical encodings are refused by the constructor and on import.
+    let mut invalid = Vec::new();
+    for program in [PROGRAM, Pubkey::default()] {
+        let mut identity = identity.clone();
+        identity[..32].copy_from_slice(program.as_ref());
+        invalid.push(identity);
+    }
+    for prefix_len in [41, 80, 255] {
+        let mut identity = identity.clone();
+        identity[32] = prefix_len;
+        invalid.push(identity);
+    }
+    for offset in (33..40).chain(48..80) {
+        let mut identity = identity.clone();
+        identity[offset] = 1;
+        invalid.push(identity);
+    }
+    invalid.extend([vec![], vec![0; 32], identity[..79].to_vec(), {
+        let mut long = identity.clone();
+        long.push(0);
+        long
+    }]);
+    for identity in invalid {
+        assert!(matches!(
+            ReservationV1::new(
+                PROGRAM,
+                AuthorityType::ProgramExec,
+                &identity,
+                Default::default()
+            ),
+            Err(ReservationError::InvalidPublicKey)
+        ));
+        let mut bytes = expected[..67].to_vec();
+        bytes.extend_from_slice(&identity);
+        assert!(matches!(
+            ReservationV1::from_bytes(&bytes, PROGRAM),
+            Err(ReservationError::InvalidPackage)
+        ));
+    }
     Ok(())
 }
