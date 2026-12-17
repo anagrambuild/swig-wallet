@@ -60,10 +60,11 @@ mod tests {
     }
 
     #[test]
-    fn oracle_permission_takes_its_discriminant() {
+    fn oracle_permissions_take_their_discriminants() {
         assert_eq!(Permission::OracleLimit as u16, 28);
-        assert!(Permission::try_from(28u16).is_ok());
-        assert!(Permission::try_from(29u16).is_err());
+        assert_eq!(Permission::OracleRecurringLimit as u16, 29);
+        assert!(Permission::try_from(29u16).is_ok());
+        assert!(Permission::try_from(30u16).is_err());
     }
 
     #[test]
