@@ -106,7 +106,7 @@ impl<'a> ReplaceAuthorityV1<'a> {
         }
 
         let new_authority_len = args.new_authority_len as usize;
-        if new_authority_len == 0 {
+        if !matches!(new_authority_len, 32 | 33 | 41 | 64 | 897 | 1024 | 1312) {
             return Err(SwigError::ReplaceAuthorityInvalidSignerLength.into());
         }
 
