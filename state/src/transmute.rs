@@ -18,7 +18,10 @@ pub trait Transmutable: Sized {
     /// the implementing type.
     #[inline(always)]
     unsafe fn load_unchecked(bytes: &[u8]) -> Result<&Self, ProgramError> {
-        if bytes.len() != Self::LEN {
+        if bytes.len() != Self::LEN
+            || bytes.len() != core::mem::size_of::<Self>()
+            || !bytes.as_ptr().cast::<Self>().is_aligned()
+        {
             return Err(ProgramError::InvalidAccountData);
         }
         Ok(&*(bytes.as_ptr() as *const Self))
@@ -38,7 +41,10 @@ pub trait TransmutableMut: Transmutable {
     /// the implementing type.
     #[inline(always)]
     unsafe fn load_mut_unchecked(bytes: &mut [u8]) -> Result<&mut Self, ProgramError> {
-        if bytes.len() != Self::LEN {
+        if bytes.len() != Self::LEN
+            || bytes.len() != core::mem::size_of::<Self>()
+            || !bytes.as_ptr().cast::<Self>().is_aligned()
+        {
             return Err(ProgramError::InvalidAccountData);
         }
         Ok(&mut *(bytes.as_mut_ptr() as *mut Self))

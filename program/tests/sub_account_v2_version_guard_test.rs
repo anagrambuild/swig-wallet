@@ -539,3 +539,59 @@ fn test_sub_account_counter_does_not_flip_swig_to_v1() {
     .unwrap();
     send(&mut context, &creator, toggle).expect("toggle must work with a non-zero counter");
 }
+
+#[test]
+fn sign_and_asset_migration_reject_legacy_and_short_headers() {
+    for length in [0, 47, 48] {
+        for migration in [false, true] {
+            let mut context = setup_test_context().unwrap();
+            let (swig, _, authority, role_id) =
+                setup_v1_before_any_sub_account(&mut context, V1_RESERVE_NONZERO_LOW_BYTE);
+            let wallet = Pubkey::find_program_address(
+                &swig_wallet_address_seeds(swig.as_ref()),
+                &program_id(),
+            )
+            .0;
+            let mut state = context.svm.get_account(&swig).unwrap();
+            if length < 48 {
+                state.data.truncate(length);
+                context.svm.set_account(swig, state).unwrap();
+            }
+            let before = [swig, wallet].map(|key| context.svm.get_account(&key));
+            let ix = if migration {
+                swig_interface::TransferAssetsV1Instruction::new_with_ed25519_authority(
+                    swig,
+                    wallet,
+                    authority.pubkey(),
+                    authority.pubkey(),
+                    role_id,
+                )
+                .unwrap()
+            } else {
+                swig_interface::SignV2Instruction::new_ed25519(
+                    swig,
+                    wallet,
+                    authority.pubkey(),
+                    solana_system_interface::instruction::transfer(&wallet, &authority.pubkey(), 1),
+                    role_id,
+                )
+                .unwrap()
+            };
+            assert_eq!(
+                send(&mut context, &authority, ix),
+                Err(TransactionError::InstructionError(
+                    0,
+                    InstructionError::Custom(if length < 48 {
+                        ERR_INVALID_DISCRIMINATOR
+                    } else {
+                        ERR_V2_WITH_SWIG_V1
+                    })
+                ))
+            );
+            assert_eq!(
+                [swig, wallet].map(|key| context.svm.get_account(&key)),
+                before
+            );
+        }
+    }
+}

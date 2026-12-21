@@ -3,6 +3,7 @@ use std::{
     fs,
     sync::{Arc, Mutex},
 };
+use swig_release::signer::ReleaseSigner;
 
 use anyhow::{Context, Result};
 use async_trait::async_trait;
@@ -12,10 +13,7 @@ use solana_loader_v3_interface::{
     instruction::UpgradeableLoaderInstruction, state::UpgradeableLoaderState,
 };
 use solana_sdk::{
-    account::Account,
-    commitment_config::CommitmentConfig,
-    pubkey::Pubkey,
-    signature::{Keypair, Signer},
+    account::Account, commitment_config::CommitmentConfig, pubkey::Pubkey, signature::Signer,
     transaction::Transaction,
 };
 use solana_sdk_ids::{bpf_loader_upgradeable, system_program};
@@ -91,7 +89,7 @@ impl RpcSender for TestRpc {
 }
 
 struct Fixture {
-    authority: Keypair,
+    authority: ReleaseSigner,
     buffer: Pubkey,
     account: Account,
     requests: Arc<Mutex<Vec<(RpcRequest, Value)>>>,
@@ -99,7 +97,7 @@ struct Fixture {
 
 impl Fixture {
     fn new() -> Result<Self> {
-        let authority = Keypair::new();
+        let authority = ReleaseSigner::generate()?;
         let mut data = bincode::serialize(&UpgradeableLoaderState::Buffer {
             authority_address: Some(authority.pubkey()),
         })?;

@@ -1933,7 +1933,7 @@ impl WithdrawFromSubAccountInstruction {
     {
         let accounts = vec![
             AccountMeta::new(swig_account, false),
-            AccountMeta::new_readonly(payer, true),
+            AccountMeta::new(payer, true),
             AccountMeta::new(sub_account, false),
             AccountMeta::new_readonly(solana_system_interface::program::ID, false),
             AccountMeta::new(swig_wallet_address, false),
@@ -2015,7 +2015,7 @@ impl WithdrawFromSubAccountInstruction {
     {
         let accounts = vec![
             AccountMeta::new(swig_account, false),
-            AccountMeta::new_readonly(payer, true),
+            AccountMeta::new(payer, true),
             AccountMeta::new(sub_account, false),
             AccountMeta::new_readonly(solana_system_interface::program::ID, false),
             AccountMeta::new(swig_wallet_address, false),
@@ -2062,7 +2062,7 @@ impl WithdrawFromSubAccountInstruction {
     {
         let accounts = vec![
             AccountMeta::new(swig_account, false),
-            AccountMeta::new_readonly(payer, true),
+            AccountMeta::new(payer, true),
             AccountMeta::new(sub_account, false),
             AccountMeta::new_readonly(solana_sdk::sysvar::instructions::ID, false),
             AccountMeta::new(swig_wallet_address, false),
@@ -2112,7 +2112,7 @@ impl WithdrawFromSubAccountInstruction {
     {
         let accounts = vec![
             AccountMeta::new(swig_account, false),
-            AccountMeta::new_readonly(payer, true),
+            AccountMeta::new(payer, true),
             AccountMeta::new(sub_account, false),
             AccountMeta::new_readonly(solana_sdk::sysvar::instructions::ID, false),
             AccountMeta::new(swig_wallet_address, false),
@@ -2156,17 +2156,15 @@ impl WithdrawFromSubAccountInstruction {
     ) -> anyhow::Result<Vec<Instruction>> {
         use solana_sdk::sysvar::instructions::ID as INSTRUCTIONS_ID;
 
-        let mut accounts = vec![
+        let instruction_sysvar_index = 3;
+        let accounts = vec![
             AccountMeta::new(swig_account, false),
             AccountMeta::new_readonly(payer, true),
             AccountMeta::new(sub_account, false),
+            AccountMeta::new_readonly(INSTRUCTIONS_ID, false),
             AccountMeta::new(swig_wallet_address, false),
             AccountMeta::new_readonly(solana_system_interface::program::ID, false),
         ];
-
-        // Add instructions sysvar at a stable index
-        let instruction_sysvar_index = accounts.len() as u8;
-        accounts.push(AccountMeta::new_readonly(INSTRUCTIONS_ID, false));
 
         let args = WithdrawFromSubAccountV1Args::new(role_id, amount);
         let args_bytes = args
@@ -2200,20 +2198,18 @@ impl WithdrawFromSubAccountInstruction {
     ) -> anyhow::Result<Vec<Instruction>> {
         use solana_sdk::sysvar::instructions::ID as INSTRUCTIONS_ID;
 
-        let mut accounts = vec![
+        let instruction_sysvar_index = 3;
+        let accounts = vec![
             AccountMeta::new(swig_account, false),
             AccountMeta::new_readonly(payer, true),
             AccountMeta::new(sub_account, false),
+            AccountMeta::new_readonly(INSTRUCTIONS_ID, false),
             AccountMeta::new(swig_wallet_address, false),
+            AccountMeta::new_readonly(solana_system_interface::program::ID, false),
             AccountMeta::new(sub_account_token, false),
             AccountMeta::new(swig_token, false),
-            AccountMeta::new_readonly(solana_system_interface::program::ID, false),
             AccountMeta::new_readonly(token_program, false),
         ];
-
-        // Add instructions sysvar at a stable index
-        let instruction_sysvar_index = accounts.len() as u8;
-        accounts.push(AccountMeta::new_readonly(INSTRUCTIONS_ID, false));
 
         let args = WithdrawFromSubAccountV1Args::new(role_id, amount);
         let args_bytes = args
@@ -2245,16 +2241,15 @@ impl WithdrawFromSubAccountInstruction {
     ) -> anyhow::Result<Vec<Instruction>> {
         use solana_sdk::sysvar::instructions::ID as INSTRUCTIONS_ID;
 
-        let mut accounts = vec![
+        let instruction_sysvar_index = 3;
+        let accounts = vec![
             AccountMeta::new(swig_account, false),
             AccountMeta::new_readonly(payer, true),
             AccountMeta::new(sub_account, false),
+            AccountMeta::new_readonly(INSTRUCTIONS_ID, false),
             AccountMeta::new(swig_wallet_address, false),
             AccountMeta::new_readonly(solana_system_interface::program::ID, false),
         ];
-
-        let instruction_sysvar_index = accounts.len() as u8;
-        accounts.push(AccountMeta::new_readonly(INSTRUCTIONS_ID, false));
 
         let args = WithdrawFromSubAccountV1Args::new(role_id, amount);
         let args_bytes = args
@@ -2288,19 +2283,18 @@ impl WithdrawFromSubAccountInstruction {
     ) -> anyhow::Result<Vec<Instruction>> {
         use solana_sdk::sysvar::instructions::ID as INSTRUCTIONS_ID;
 
-        let mut accounts = vec![
+        let instruction_sysvar_index = 3;
+        let accounts = vec![
             AccountMeta::new(swig_account, false),
             AccountMeta::new_readonly(payer, true),
             AccountMeta::new(sub_account, false),
+            AccountMeta::new_readonly(INSTRUCTIONS_ID, false),
             AccountMeta::new(swig_wallet_address, false),
+            AccountMeta::new_readonly(solana_system_interface::program::ID, false),
             AccountMeta::new(sub_account_token, false),
             AccountMeta::new(swig_token, false),
-            AccountMeta::new_readonly(solana_system_interface::program::ID, false),
             AccountMeta::new_readonly(token_program, false),
         ];
-
-        let instruction_sysvar_index = accounts.len() as u8;
-        accounts.push(AccountMeta::new_readonly(INSTRUCTIONS_ID, false));
 
         let args = WithdrawFromSubAccountV1Args::new(role_id, amount);
         let args_bytes = args
@@ -2364,7 +2358,7 @@ impl SubAccountSignInstruction {
         F: FnMut(&[u8]) -> [u8; 65],
     {
         let accounts = vec![
-            AccountMeta::new_readonly(swig_account, false),
+            AccountMeta::new(swig_account, false),
             AccountMeta::new(sub_account, false),
             AccountMeta::new_readonly(solana_system_interface::program::ID, false),
         ];
@@ -2406,7 +2400,7 @@ impl SubAccountSignInstruction {
         F: FnMut(&[u8]) -> [u8; 64],
     {
         let accounts = vec![
-            AccountMeta::new_readonly(swig_account, false),
+            AccountMeta::new(swig_account, false),
             AccountMeta::new(sub_account, false),
             AccountMeta::new_readonly(solana_system_interface::program::ID, false),
             AccountMeta::new_readonly(solana_sdk::sysvar::instructions::ID, false),
@@ -2442,7 +2436,7 @@ impl SubAccountSignInstruction {
     pub fn new_with_program_exec(
         swig_account: Pubkey,
         sub_account: Pubkey,
-        payer: Pubkey,
+        _payer: Pubkey,
         preceding_instruction: Instruction,
         role_id: u32,
         instructions: Vec<Instruction>,
@@ -2451,7 +2445,6 @@ impl SubAccountSignInstruction {
 
         let mut accounts = vec![
             AccountMeta::new_readonly(swig_account, false),
-            AccountMeta::new_readonly(payer, true),
             AccountMeta::new(sub_account, false),
             AccountMeta::new_readonly(solana_system_interface::program::ID, false),
         ];
@@ -2485,7 +2478,7 @@ impl SubAccountSignInstruction {
     pub fn new_with_program_exec_ix_index(
         swig_account: Pubkey,
         sub_account: Pubkey,
-        payer: Pubkey,
+        _payer: Pubkey,
         preceding_instruction: Instruction,
         role_id: u32,
         instructions: Vec<Instruction>,
@@ -2495,7 +2488,6 @@ impl SubAccountSignInstruction {
 
         let mut accounts = vec![
             AccountMeta::new_readonly(swig_account, false),
-            AccountMeta::new_readonly(payer, true),
             AccountMeta::new(sub_account, false),
             AccountMeta::new_readonly(solana_system_interface::program::ID, false),
         ];
@@ -2572,7 +2564,7 @@ impl ToggleSubAccountInstruction {
     {
         let accounts = vec![
             AccountMeta::new(swig_account, false),
-            AccountMeta::new_readonly(payer, true),
+            AccountMeta::new(payer, true),
             AccountMeta::new(sub_account, false),
         ];
 
@@ -2613,7 +2605,7 @@ impl ToggleSubAccountInstruction {
     {
         let accounts = vec![
             AccountMeta::new(swig_account, false),
-            AccountMeta::new_readonly(payer, true),
+            AccountMeta::new(payer, true),
             AccountMeta::new(sub_account, false),
             AccountMeta::new_readonly(solana_system_interface::program::ID, false),
             AccountMeta::new_readonly(solana_sdk::sysvar::instructions::ID, false),

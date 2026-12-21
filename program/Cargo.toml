@@ -23,7 +23,7 @@ swig-assertions = { version = "=3.0.0", path = "../assertions" }
 static_assertions = "1.1.0"
 bs58 = "0.5.1"
 num_enum = "0.7.3"
-bytemuck = { version = "1.13.1", features = ["derive"] }
+bytemuck = { version = "1.13.1", features = ["derive", "extern_crate_alloc"] }
 no-padding = { package = "swig-no-padding", version = "=3.0.0", path = "../no-padding" }
 solana-security-txt = "=1.1.1"
 default-env = "=0.1.1"

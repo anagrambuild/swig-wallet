@@ -217,8 +217,10 @@ pub fn display_swig(swig_pubkey: Pubkey, swig_account: &Account) -> Result<(), S
                     }
                 );
                 if action.scope_type > 0 {
-                    println!("║ │  │  ├─ Limit: {} ", action.limit);
-                    println!("║ │  │  ├─ Current Usage: {} ", action.current_amount);
+                    let limit = action.limit;
+                    let current_amount = action.current_amount;
+                    println!("║ │  │  ├─ Limit: {limit} ");
+                    println!("║ │  │  ├─ Current Usage: {current_amount} ");
                 }
                 if action.scope_type == 2 {
                     println!("║ │  │  ├─ Window: {} slots", action.window);

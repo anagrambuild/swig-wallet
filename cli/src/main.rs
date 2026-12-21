@@ -30,6 +30,9 @@ use swig_sdk::{
     ClientRole, Permission, RecurringConfig, SwigError, SwigWallet,
 };
 
+const TOKEN_2022_PROGRAM_ID: Pubkey =
+    Pubkey::from_str_const("TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb");
+
 mod commands;
 mod config;
 mod interactive;
@@ -75,6 +78,14 @@ pub struct SwigCli {
     #[arg(short = 's', long, help = "Save current authority settings as default")]
     pub save_config: bool,
 
+    /// Ed25519 keypair file for an active session when using a session role.
+    #[arg(long, global = true)]
+    pub session_keypair: Option<PathBuf>,
+
+    /// Maximum age in slots for a newly created root session role.
+    #[arg(long, global = true, default_value_t = 100, value_parser = clap::value_parser!(u64).range(1..))]
+    pub session_max_slots: u64,
+
     #[command(subcommand)]
     pub command: Option<Command>,
 }
@@ -85,11 +96,11 @@ pub enum Command {
     Create {
         #[arg(short, long)]
         authority_type: Option<String>,
-        #[arg(short, long)]
+        #[arg(long)]
         authority: Option<String>,
-        #[arg(short, long)]
+        #[arg(long = "authority-key-file", value_name = "PATH", value_parser = read_signing_key, help = "File containing the authority signing key")]
         authority_kp: Option<String>,
-        #[arg(short, long)]
+        #[arg(long = "fee-payer-key-file", value_name = "PATH", value_parser = read_signing_key, help = "File containing the fee payer signing key")]
         fee_payer: Option<String>,
         #[arg(short, long = "swig-id")]
         id: Option<String>,
@@ -99,19 +110,22 @@ pub enum Command {
         // Signing authority
         #[arg(short, long)]
         authority_type: Option<String>,
-        #[arg(short, long)]
+        #[arg(long)]
         authority: Option<String>,
-        #[arg(short, long)]
+        #[arg(long = "authority-key-file", value_name = "PATH", value_parser = read_signing_key, help = "File containing the authority signing key")]
         authority_kp: Option<String>,
-        #[arg(short, long)]
+        #[arg(long = "fee-payer-key-file", value_name = "PATH", value_parser = read_signing_key, help = "File containing the fee payer signing key")]
         fee_payer: Option<String>,
         #[arg(short, long = "swig-id")]
         id: String,
         // New authority
         #[arg(short, long)]
         new_authority: Option<String>,
-        #[arg(short, long)]
+        #[arg(long)]
         new_authority_type: Option<String>,
+        /// Maximum session duration in slots for a new session authority.
+        #[arg(long)]
+        max_session_slots: Option<u64>,
         /// Permission JSON objects; repeat the flag or pass several values
         #[arg(short, long, value_parser, num_args = 1..)]
         permissions: Vec<String>,
@@ -121,11 +135,11 @@ pub enum Command {
         // Signing authority
         #[arg(short, long)]
         authority_type: Option<String>,
-        #[arg(short, long)]
+        #[arg(long)]
         authority: Option<String>,
-        #[arg(short, long)]
+        #[arg(long = "authority-key-file", value_name = "PATH", value_parser = read_signing_key, help = "File containing the authority signing key")]
         authority_kp: Option<String>,
-        #[arg(short, long)]
+        #[arg(long = "fee-payer-key-file", value_name = "PATH", value_parser = read_signing_key, help = "File containing the fee payer signing key")]
         fee_payer: Option<String>,
         #[arg(short, long = "swig-id")]
         id: String,
@@ -142,16 +156,16 @@ pub enum Command {
         // Signing authority
         #[arg(short, long)]
         authority_type: Option<String>,
-        #[arg(short, long)]
+        #[arg(long)]
         authority: Option<String>,
-        #[arg(short, long)]
+        #[arg(long = "authority-key-file", value_name = "PATH", value_parser = read_signing_key, help = "File containing the authority signing key")]
         authority_kp: Option<String>,
-        #[arg(short, long)]
+        #[arg(long = "fee-payer-key-file", value_name = "PATH", value_parser = read_signing_key, help = "File containing the fee payer signing key")]
         fee_payer: Option<String>,
         #[arg(short, long = "swig-id")]
         id: String,
         // Authority to update
-        #[arg(short, long)]
+        #[arg(long)]
         authority_to_update_id: u32,
         // Update operation
         #[arg(short, long)]
@@ -160,10 +174,10 @@ pub enum Command {
         #[arg(short, long, value_parser, num_args = 0..)]
         permissions: Vec<String>,
         // Action types to remove (for RemoveActionsByType operation)
-        #[arg(short, long, value_parser, num_args = 0.., value_delimiter = ',')]
+        #[arg(long, value_parser, num_args = 0.., value_delimiter = ',')]
         action_types: Vec<String>,
         // Indices to remove (for RemoveActionsByIndex operation)
-        #[arg(short, long, value_parser, num_args = 0.., value_delimiter = ',')]
+        #[arg(long, value_parser, num_args = 0.., value_delimiter = ',')]
         indices: Vec<u16>,
     },
     /// View wallet details
@@ -171,9 +185,9 @@ pub enum Command {
         // Signing authority
         #[arg(short, long)]
         authority_type: Option<String>,
-        #[arg(short, long)]
+        #[arg(long)]
         authority: Option<String>,
-        #[arg(short, long)]
+        #[arg(long = "authority-key-file", value_name = "PATH", value_parser = read_signing_key, help = "File containing the authority signing key")]
         authority_kp: Option<String>,
         #[arg(short, long = "swig-id")]
         id: String,
@@ -183,9 +197,9 @@ pub enum Command {
         // Signing authority
         #[arg(short, long)]
         authority_type: Option<String>,
-        #[arg(short, long)]
+        #[arg(long)]
         authority: Option<String>,
-        #[arg(short, long)]
+        #[arg(long = "authority-key-file", value_name = "PATH", value_parser = read_signing_key, help = "File containing the authority signing key")]
         authority_kp: Option<String>,
         #[arg(short, long = "swig-id")]
         id: String,
@@ -195,24 +209,24 @@ pub enum Command {
         // Signing authority
         #[arg(short, long)]
         authority_type: Option<String>,
-        #[arg(short, long)]
+        #[arg(long)]
         authority: Option<String>,
-        #[arg(short, long)]
+        #[arg(long = "authority-key-file", value_name = "PATH", value_parser = read_signing_key, help = "File containing the authority signing key")]
         authority_kp: Option<String>,
         #[arg(short, long = "swig-id")]
         id: String,
-        #[arg(short, long)]
+        #[arg(long)]
         authority_to_fetch: String,
-        #[arg(short, long)]
+        #[arg(long)]
         authority_type_to_fetch: String,
     },
     /// Create a sub-account for the wallet
     CreateSubAccount {
         #[arg(short, long)]
         authority_type: Option<String>,
-        #[arg(short, long)]
+        #[arg(long)]
         authority: Option<String>,
-        #[arg(short, long)]
+        #[arg(long = "authority-key-file", value_name = "PATH", value_parser = read_signing_key, help = "File containing the authority signing key")]
         authority_kp: Option<String>,
         #[arg(short, long = "swig-id")]
         id: String,
@@ -221,24 +235,24 @@ pub enum Command {
     TransferFromSubAccount {
         #[arg(short, long)]
         authority_type: Option<String>,
-        #[arg(short, long)]
+        #[arg(long)]
         authority: Option<String>,
-        #[arg(short, long)]
+        #[arg(long = "authority-key-file", value_name = "PATH", value_parser = read_signing_key, help = "File containing the authority signing key")]
         authority_kp: Option<String>,
         #[arg(short, long = "swig-id")]
         id: String,
         #[arg(short, long)]
         recipient: String,
-        #[arg(short, long)]
+        #[arg(long)]
         amount: u64,
     },
     /// Toggle a sub-account
     ToggleSubAccount {
         #[arg(short, long)]
         authority_type: Option<String>,
-        #[arg(short, long)]
+        #[arg(long)]
         authority: Option<String>,
-        #[arg(short, long)]
+        #[arg(long = "authority-key-file", value_name = "PATH", value_parser = read_signing_key, help = "File containing the authority signing key")]
         authority_kp: Option<String>,
         #[arg(short, long = "swig-id")]
         id: String,
@@ -251,15 +265,15 @@ pub enum Command {
     WithdrawFromSubAccount {
         #[arg(short, long)]
         authority_type: Option<String>,
-        #[arg(short, long)]
+        #[arg(long)]
         authority: Option<String>,
-        #[arg(short, long)]
+        #[arg(long = "authority-key-file", value_name = "PATH", value_parser = read_signing_key, help = "File containing the authority signing key")]
         authority_kp: Option<String>,
         #[arg(short, long = "swig-id")]
         id: String,
         #[arg(short, long)]
         sub_account: String,
-        #[arg(short, long)]
+        #[arg(long)]
         amount: u64,
     },
     /// Hold part of the wallet's SOL or token balance until an expiry slot.
@@ -270,9 +284,9 @@ pub enum Command {
         authority_type: Option<String>,
         #[arg(long)]
         authority: Option<String>,
-        #[arg(long)]
+        #[arg(long = "authority-key-file", value_name = "PATH", value_parser = read_signing_key, help = "File containing the authority signing key")]
         authority_kp: Option<String>,
-        #[arg(long)]
+        #[arg(long = "fee-payer-key-file", value_name = "PATH", value_parser = read_signing_key, help = "File containing the fee payer signing key")]
         fee_payer: Option<String>,
         #[arg(long = "swig-id")]
         id: String,
@@ -299,9 +313,9 @@ pub enum Command {
         authority_type: Option<String>,
         #[arg(long)]
         authority: Option<String>,
-        #[arg(long)]
+        #[arg(long = "authority-key-file", value_name = "PATH", value_parser = read_signing_key, help = "File containing the authority signing key")]
         authority_kp: Option<String>,
-        #[arg(long)]
+        #[arg(long = "fee-payer-key-file", value_name = "PATH", value_parser = read_signing_key, help = "File containing the fee payer signing key")]
         fee_payer: Option<String>,
         #[arg(long = "swig-id")]
         id: String,
@@ -314,11 +328,12 @@ pub enum Command {
         authority_type: Option<String>,
         #[arg(long)]
         authority: Option<String>,
-        #[arg(long)]
+        #[arg(long = "authority-key-file", value_name = "PATH", value_parser = read_signing_key, help = "File containing the authority signing key")]
         authority_kp: Option<String>,
         #[arg(long = "swig-id")]
         id: String,
-        /// Include expired and fully captured locks that have not been pruned yet
+        /// Include expired and fully captured locks that have not been pruned
+        /// yet
         #[arg(long)]
         all: bool,
     },
@@ -331,8 +346,26 @@ pub enum Command {
     },
 }
 
+/// Read an encoded key from a file. Standard Solana byte-array keyfiles are
+/// accepted alongside the base58 and hex encodings used by the CLI.
+fn read_signing_key(path: &str) -> Result<String, String> {
+    let contents = fs::read_to_string(path).map_err(|_| "cannot read signing key file")?;
+    let encoded = contents.trim();
+    if encoded.starts_with('[') {
+        let bytes: Vec<u8> = serde_json::from_str(encoded).map_err(|_| "invalid keypair file")?;
+        let key = Keypair::try_from(bytes.as_slice()).map_err(|_| "invalid keypair file")?;
+        return Ok(key.to_base58_string());
+    }
+    if encoded.is_empty() {
+        return Err("signing key file is empty".into());
+    }
+    Ok(encoded.to_owned())
+}
+
 pub struct SwigCliContext {
     pub payer: Keypair,
+    pub session_signer: Option<Keypair>,
+    pub session_max_slots: u64,
     pub config_dir: PathBuf,
     pub rpc_url: String,
     pub authority: Option<Keypair>,
@@ -423,7 +456,16 @@ fn setup(cli: &SwigCli) -> Result<SwigCliContext> {
     let payer = read_keypair_file(&keypair_path)
         .map_err(|e| anyhow!("Failed to read keypair file: {}", e))?;
 
+    let session_signer = cli
+        .session_keypair
+        .as_ref()
+        .map(|path| {
+            read_keypair_file(path).map_err(|_| anyhow!("Could not read session keypair file"))
+        })
+        .transpose()?;
     Ok(SwigCliContext {
+        session_signer,
+        session_max_slots: cli.session_max_slots,
         payer,
         config_dir,
         rpc_url,
@@ -434,18 +476,13 @@ fn setup(cli: &SwigCli) -> Result<SwigCliContext> {
     })
 }
 
-fn get_config_path() -> PathBuf {
-    if let Some(base_dirs) = BaseDirs::new() {
-        base_dirs.data_dir().join("swig-cli")
-    } else {
-        PathBuf::from(".")
-    }
-}
-
-fn ensure_config_dir() -> std::io::Result<PathBuf> {
-    let config_path = get_config_path();
-    std::fs::create_dir_all(&config_path)?;
-    Ok(config_path)
+fn ensure_config_dir() -> Result<PathBuf> {
+    let dirs = BaseDirs::new().ok_or_else(|| anyhow!("Cannot locate your user data directory"))?;
+    let path = dirs.data_dir().join("swig-cli");
+    fs::create_dir_all(&path)?;
+    #[cfg(unix)]
+    config::private_path(&path, true)?;
+    Ok(path)
 }
 
 /// Helper functions for getting inputs from interactive mode
@@ -660,7 +697,7 @@ fn get_permissions_interactive() -> Result<Vec<Permission>> {
 
                 let program_id = match program_idx {
                     0 => spl_token::ID,
-                    1 => todo!("Token2022 program ID"), // Add Token2022 program ID when available
+                    1 => crate::TOKEN_2022_PROGRAM_ID,
                     _ => unreachable!(),
                 };
 
@@ -677,7 +714,7 @@ fn get_permissions_interactive() -> Result<Vec<Permission>> {
                     .interact()?;
 
                 let (limit, window) = if has_limit {
-                    let limit: u64 = Input::with_theme(&ColorfulTheme::default())
+                    let limit: u128 = Input::with_theme(&ColorfulTheme::default())
                         .with_prompt("Enter transfer limit amount")
                         .interact_text()?;
 
@@ -712,9 +749,33 @@ fn get_permissions_interactive() -> Result<Vec<Permission>> {
                     sub_account: [0; 32],
                 }
             },
-            12 => Permission::Stake {
-                amount: 0,
-                recurring: None,
+            12 => {
+                // Get the stake allowance
+                let amount: u64 = Input::with_theme(&ColorfulTheme::default())
+                    .with_prompt("Enter stake amount limit (in lamports)")
+                    .interact_text()?;
+
+                // Check if recurring
+                let is_recurring = Confirm::with_theme(&ColorfulTheme::default())
+                    .with_prompt("Make this a recurring limit?")
+                    .default(false)
+                    .interact()?;
+
+                let recurring = if is_recurring {
+                    let window: u64 = Input::with_theme(&ColorfulTheme::default())
+                        .with_prompt("Enter time window in slots")
+                        .interact_text()?;
+                    if window == 0 {
+                        return Err(anyhow!(
+                            "A recurring stake window must contain at least one slot"
+                        ));
+                    }
+                    Some(RecurringConfig::new(window))
+                } else {
+                    None
+                };
+
+                Permission::Stake { amount, recurring }
             },
             13 => Permission::StakeAll,
             _ => unreachable!(),
@@ -744,6 +805,69 @@ pub fn remove_authority_bytes(authority: &str, authority_type: Option<String>) -
     format_authority(authority, &authority_type)
 }
 
+fn encode_authority_grant(
+    kind: AuthorityType,
+    root: Vec<u8>,
+    slots: Option<u64>,
+) -> Result<Vec<u8>> {
+    use swig_sdk::{
+        authority::{
+            ed25519::CreateEd25519SessionAuthority, secp256k1::CreateSecp256k1SessionAuthority,
+            secp256r1::CreateSecp256r1SessionAuthority,
+        },
+        IntoBytes,
+    };
+    let session = matches!(
+        kind,
+        AuthorityType::Ed25519Session
+            | AuthorityType::Secp256k1Session
+            | AuthorityType::Secp256r1Session
+    );
+    if !session {
+        anyhow::ensure!(
+            slots.is_none(),
+            "Maximum session duration applies only to session authorities"
+        );
+        return Ok(root);
+    }
+    let slots = slots
+        .filter(|slots| *slots > 0)
+        .ok_or_else(|| anyhow!("A positive maximum session duration in slots is required"))?;
+    let invalid = || anyhow!("Invalid root key length for session authority");
+    match kind {
+        AuthorityType::Ed25519Session => Ok(CreateEd25519SessionAuthority::new(
+            root.try_into().map_err(|_| invalid())?,
+            [0; 32],
+            slots,
+        )
+        .into_bytes()
+        .map_err(|_| invalid())?
+        .to_vec()),
+        AuthorityType::Secp256k1Session => {
+            let public = if root.len() == 33 && matches!(root[0], 2 | 3) {
+                let mut padded = [0; 64];
+                padded[..33].copy_from_slice(&root);
+                padded
+            } else {
+                root.try_into().map_err(|_| invalid())?
+            };
+            Ok(CreateSecp256k1SessionAuthority::new(public, [0; 32], slots)
+                .into_bytes()
+                .map_err(|_| invalid())?
+                .to_vec())
+        },
+        AuthorityType::Secp256r1Session => Ok(CreateSecp256r1SessionAuthority::new(
+            root.try_into().map_err(|_| invalid())?,
+            [0; 32],
+            slots,
+        )
+        .into_bytes()
+        .map_err(|_| invalid())?
+        .to_vec()),
+        _ => Err(invalid()),
+    }
+}
+
 pub fn format_authority(authority: &str, authority_type: &AuthorityType) -> Result<Vec<u8>> {
     match authority_type {
         AuthorityType::Ed25519 | AuthorityType::Ed25519Session => {
@@ -768,8 +892,17 @@ pub fn format_authority(authority: &str, authority_type: &AuthorityType) -> Resu
             } else if authority_bytes.len() == 33
                 && (authority_bytes[0] == 0x02 || authority_bytes[0] == 0x03)
             {
-                // Compressed format - remove the prefix
-                Ok(authority_bytes[1..].to_vec())
+                let group = openssl::ec::EcGroup::from_curve_name(openssl::nid::Nid::SECP256K1)?;
+                let mut ctx = openssl::bn::BigNumContext::new()?;
+                let point = openssl::ec::EcPoint::from_bytes(&group, &authority_bytes, &mut ctx)?;
+                let key = point.to_bytes(
+                    &group,
+                    openssl::ec::PointConversionForm::UNCOMPRESSED,
+                    &mut ctx,
+                )?;
+                Ok(key[1..].to_vec())
+            } else if authority_bytes.len() == 64 {
+                Ok(authority_bytes)
             } else {
                 Err(anyhow!(
                     "Invalid Secp256k1 public key format - expected 33 bytes (compressed) or 65 \
@@ -889,3 +1022,35 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+#[path = "../tests/unit/session_grants.rs"]
+mod session_grants;
+
+#[cfg(test)]
+#[path = "../tests/unit/wide_scope_json.rs"]
+mod wide_scope_json;
+
+#[cfg(test)]
+#[path = "../tests/unit/session_role_setup.rs"]
+mod session_role_setup;
+
+#[cfg(test)]
+#[path = "../tests/unit/authority_identity.rs"]
+mod authority_identity;
+
+#[cfg(test)]
+#[path = "../tests/unit/generated_session_key.rs"]
+mod generated_session_key;
+
+#[cfg(test)]
+#[path = "../tests/unit/sub_account_json_tests.rs"]
+mod sub_account_json_tests;
+
+#[cfg(test)]
+#[path = "../tests/unit/compressed_keys.rs"]
+mod compressed_keys;
+
+#[cfg(test)]
+#[path = "../tests/unit/signing_key_options.rs"]
+mod signing_key_options;

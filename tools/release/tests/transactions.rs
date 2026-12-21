@@ -1,17 +1,13 @@
 use anyhow::{Context, Result};
 use solana_message_v1::{v1::TransactionConfig, VersionedMessage};
-use solana_sdk::{
-    hash::Hash,
-    instruction::Instruction,
-    pubkey::Pubkey,
-    signature::{Keypair, Signer},
-};
+use solana_sdk::{hash::Hash, instruction::Instruction, pubkey::Pubkey, signature::Signer};
 use solana_transaction_v1::versioned::VersionedTransaction;
+use swig_release::signer::ReleaseSigner;
 use swig_release::transactions::{build_v1_transaction, measured_limits};
 
 #[test]
 fn v1_native_codec_roundtrips_signatures_and_exceeds_the_old_limit() -> Result<()> {
-    let payer = Keypair::new();
+    let payer = ReleaseSigner::generate()?;
     let instruction = Instruction {
         program_id: Pubkey::new_unique(),
         accounts: vec![],

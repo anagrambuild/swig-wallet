@@ -485,8 +485,7 @@ fn test_transfer_assets_unmigrated_account() {
     let authority = Keypair::new();
     let id = rand::random::<[u8; 32]>();
 
-    // Create an unmigrated swig account (v1, no wallet address)
-    println!("Creating unmigrated Swig account...");
+    // Create a valid account, then model an unmigrated header.
     let swig_created = create_swig_ed25519(&mut context, &authority, id);
     assert!(
         swig_created.is_ok(),
@@ -495,38 +494,28 @@ fn test_transfer_assets_unmigrated_account() {
     );
     let (swig_pubkey, _bench) = swig_created.unwrap();
 
-    // Manually set wallet_bump to 0 to simulate unmigrated account
+    // Set the actual wallet_bump field without corrupting authority bytes.
     let mut swig_account = context.svm.get_account(&swig_pubkey).unwrap();
-    // The wallet_bump is at offset 65 in the Swig struct (after discriminator + id
-    // + role_counter + roles)
-    swig_account.data[65] = 0; // Set wallet_bump to 0
+    swig_account.data[core::mem::offset_of!(Swig, wallet_bump)] = 0;
     context.svm.set_account(swig_pubkey, swig_account).unwrap();
 
-    // Get the would-be wallet address (but it doesn't exist for unmigrated
-    // accounts)
+    // Keep the valid wallet address so rejection must come from the version guard.
     let (swig_wallet_address_pubkey, _) = Pubkey::find_program_address(
         &swig_wallet_address_seeds(&swig_pubkey.to_bytes()),
         &program_id(),
     );
-
-    // Create the wallet address account manually (empty system account)
-    let wallet_account = solana_sdk::account::Account {
-        lamports: 0,
-        data: vec![],
-        owner: solana_system_interface::program::ID,
-        executable: false,
-        rent_epoch: u64::MAX,
-    };
-    context
-        .svm
-        .set_account(swig_wallet_address_pubkey, wallet_account)
-        .unwrap();
 
     // Fund the swig account with extra lamports
     let extra_lamports = 5_000_000u64;
     let mut swig_account = context.svm.get_account(&swig_pubkey).unwrap();
     swig_account.lamports += extra_lamports;
     context.svm.set_account(swig_pubkey, swig_account).unwrap();
+
+    let config_before = context.svm.get_account(&swig_pubkey).unwrap();
+    let wallet_before = context
+        .svm
+        .get_account(&swig_wallet_address_pubkey)
+        .unwrap();
 
     // Try to transfer assets from unmigrated account - this should fail
     let transfer_ix = create_transfer_assets_instruction(
@@ -552,11 +541,24 @@ fn test_transfer_assets_unmigrated_account() {
 
     let tx = VersionedTransaction::try_new(message, &[&context.default_payer, &authority]).unwrap();
 
-    let result = context.svm.send_transaction(tx);
-    // This should fail because the account is not migrated (wallet_bump = 0)
-    assert!(
-        result.is_err(),
-        "Transaction should have failed for unmigrated account"
+    let error = context.svm.send_transaction(tx).unwrap_err();
+    assert_eq!(
+        error.err,
+        TransactionError::InstructionError(
+            1,
+            InstructionError::Custom(swig::error::SwigError::SignV2CannotBeUsedWithSwigV1 as u32),
+        ),
+    );
+    assert_eq!(
+        context.svm.get_account(&swig_pubkey).unwrap(),
+        config_before
+    );
+    assert_eq!(
+        context
+            .svm
+            .get_account(&swig_wallet_address_pubkey)
+            .unwrap(),
+        wallet_before,
     );
 }
 

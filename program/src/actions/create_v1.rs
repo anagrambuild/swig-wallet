@@ -156,7 +156,14 @@ pub fn create_v1(ctx: Context<CreateV1Accounts>, create: &[u8]) -> ProgramResult
     check_system_owner(ctx.accounts.swig, SwigError::OwnerMismatchSwigAccount)?;
     check_zero_data(ctx.accounts.swig, SwigError::AccountNotEmptySwigAccount)?;
 
-    let create_v1 = CreateV1::from_instruction_bytes(create)?;
+    let mut create_v1 = CreateV1::from_instruction_bytes(create)?;
+    // Direct compressed keys leave the wire action stream unaligned.
+    // u64 storage supplies eight-byte alignment; trim padding to preserve the wire length.
+    let action_words;
+    if !create_v1.actions.as_ptr().cast::<u64>().is_aligned() {
+        action_words = bytemuck::pod_collect_to_vec::<u8, u64>(create_v1.actions);
+        create_v1.actions = &bytemuck::cast_slice(&action_words)[..create_v1.actions.len()];
+    }
     let bump = find_self_pda(
         &swig_account_seeds(&create_v1.args.id),
         ctx.accounts.swig.key(),
@@ -176,24 +183,14 @@ pub fn create_v1(ctx: Context<CreateV1Accounts>, create: &[u8]) -> ProgramResult
         SwigError::AccountNotEmptySwigAccount,
     )?;
 
-    let wallet_address_bump = check_self_pda(
-        &swig_wallet_address_seeds_with_bump(
-            ctx.accounts.swig.key().as_ref(),
-            &[create_v1.args.wallet_address_bump],
-        ),
+    let wallet_address_bump = find_self_pda(
+        &swig_state::swig::swig_wallet_address_seeds(ctx.accounts.swig.key().as_ref()),
         ctx.accounts.swig_wallet_address.key(),
         SwigError::InvalidSeedSwigAccount,
     )?;
-
-    // Validate swig wallet address PDA
-    let wallet_address_bump = check_self_pda(
-        &swig_wallet_address_seeds_with_bump(
-            ctx.accounts.swig.key().as_ref(),
-            &[create_v1.args.wallet_address_bump],
-        ),
-        ctx.accounts.swig_wallet_address.key(),
-        SwigError::InvalidSeedSwigAccount,
-    )?;
+    if create_v1.args.wallet_address_bump != wallet_address_bump {
+        return Err(SwigError::InvalidSeedSwigAccount.into());
+    }
 
     let manage_authority_action = create_v1.get_action::<ManageAuthority>()?;
     let all_action = create_v1.get_action::<All>()?;

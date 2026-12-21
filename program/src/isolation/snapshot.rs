@@ -37,13 +37,18 @@ pub struct IsolationGuard<'a> {
 pub(super) struct SignerSnapshot {
     pub index: u8,
     pub lamports: u64,
+    pub prev_lamports: u64,
     pub system_account: bool,
 }
 
 #[derive(Clone, Copy)]
 pub(super) struct CreationSnapshot {
     pub index: u8,
+    pub initial_lamports: u64,
     pub lamports: u64,
+    pub data_len: usize,
+    pub attributed_rent: u64,
+    pub payer_signer: u8,
 }
 
 #[derive(Clone, Copy)]
@@ -67,14 +72,15 @@ pub(super) struct FrozenSnapshot {
 }
 
 /// Initialize only captured entries. Zeroing unused capacity is costly on SBF.
-/// `push` is the only writer; `as_slice` exposes exactly the initialized prefix.
-pub(super) struct Snapshots<T: Copy, const N: usize> {
+/// `push` is the only writer; `as_slice` exposes exactly the initialized
+/// prefix.
+pub(crate) struct Snapshots<T: Copy, const N: usize> {
     entries: [MaybeUninit<T>; N],
     len: usize,
 }
 
 impl<T: Copy, const N: usize> Snapshots<T, N> {
-    const fn new() -> Self {
+    pub(crate) const fn new() -> Self {
         Self {
             entries: [const { MaybeUninit::uninit() }; N],
             len: 0,
@@ -82,7 +88,7 @@ impl<T: Copy, const N: usize> Snapshots<T, N> {
     }
 
     #[inline(always)]
-    fn push(&mut self, entry: T) -> ProgramResult {
+    pub(crate) fn push(&mut self, entry: T) -> ProgramResult {
         if self.len == N {
             return Err(SwigError::InvalidAccountsLength.into());
         }
@@ -96,6 +102,12 @@ impl<T: Copy, const N: usize> Snapshots<T, N> {
         // SAFETY: only push advances len, after writing the entry. The backing
         // array has T's alignment and remains borrowed for the slice lifetime.
         unsafe { core::slice::from_raw_parts(self.entries.as_ptr().cast::<T>(), self.len) }
+    }
+
+    #[inline(always)]
+    pub(crate) fn as_mut_slice(&mut self) -> &mut [T] {
+        // SAFETY: `push` initialized every entry in the exposed prefix.
+        unsafe { core::slice::from_raw_parts_mut(self.entries.as_mut_ptr().cast::<T>(), self.len) }
     }
 }
 
@@ -136,12 +148,14 @@ impl<'a> IsolationGuard<'a> {
             {
                 continue;
             }
+            let lamports = account.lamports();
             guard.signers.push(SignerSnapshot {
                 index: index as u8,
-                lamports: account.lamports(),
+                lamports,
+                prev_lamports: lamports,
                 // Existing SOL accounts retain their program owner and shape;
                 // a fresh keypair may become a new account.
-                system_account: account.lamports() != 0
+                system_account: lamports != 0
                     && account.is_owned_by(&crate::SYSTEM_PROGRAM_ID)
                     && account.data_len() == 0,
             })?;
@@ -192,9 +206,14 @@ impl<'a> IsolationGuard<'a> {
                 guard.creation_overflow = true;
                 return Ok(());
             }
+            let lamports = account.lamports();
             return guard.creations.push(CreationSnapshot {
                 index: index as u8,
-                lamports: account.lamports(),
+                initial_lamports: lamports,
+                lamports,
+                data_len: 0,
+                attributed_rent: 0,
+                payer_signer: u8::MAX,
             });
         }
         let owner = account.owner();

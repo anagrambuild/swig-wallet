@@ -1,3 +1,4 @@
+use crate::signer::ReleaseSigner;
 use anyhow::{anyhow, ensure, Context, Result};
 use base64::{engine::general_purpose::STANDARD, Engine};
 use serde::Deserialize;
@@ -10,7 +11,7 @@ use solana_message_v1::{
 use solana_sdk::{
     hash::Hash,
     instruction::Instruction,
-    signature::{Keypair, Signature, Signer},
+    signature::{Signature, Signer},
     transaction::TransactionError,
 };
 use solana_transaction_v1::versioned::VersionedTransaction;
@@ -43,7 +44,7 @@ pub struct PreparedTransaction {
 /// Squads' SDK 2.x instructions cross into the current SDK only at the outer
 /// transaction boundary. Both compilation and v1 wire encoding are SDK-owned.
 pub fn build_v1_transaction(
-    payer: &Keypair,
+    payer: &ReleaseSigner,
     instructions: &[Instruction],
     blockhash: Hash,
     config: TransactionConfig,
@@ -117,7 +118,7 @@ pub fn measured_limits(units: u64, loaded_bytes: u32) -> Result<TransactionConfi
 
 pub async fn prepare_proposal_transaction(
     rpc: &RpcClient,
-    payer: &Keypair,
+    payer: &ReleaseSigner,
     instructions: &[Instruction],
 ) -> Result<PreparedTransaction> {
     let blockhash = rpc

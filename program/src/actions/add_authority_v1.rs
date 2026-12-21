@@ -173,10 +173,17 @@ pub fn add_authority_v1(
         32,
         SwigError::InvalidSystemProgram,
     )?;
-    let add_authority_v1 = AddAuthorityV1::from_instruction_bytes(add).map_err(|e| {
+    let mut add_authority_v1 = AddAuthorityV1::from_instruction_bytes(add).map_err(|e| {
         msg!("AddAuthorityV1 Args Error: {:?}", e);
         ProgramError::InvalidInstructionData
     })?;
+    // Keep authentication on the original bytes; only typed action reads need alignment.
+    let action_words;
+    if !add_authority_v1.actions.as_ptr().cast::<u64>().is_aligned() {
+        action_words = bytemuck::pod_collect_to_vec::<u8, u64>(add_authority_v1.actions);
+        add_authority_v1.actions =
+            &bytemuck::cast_slice(&action_words)[..add_authority_v1.actions.len()];
+    }
     // closure here to avoid borrowing swig_account_data for the whole function so
     // that we can mutate after realloc
 

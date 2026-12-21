@@ -134,18 +134,8 @@ fn wsol_close_case(
         });
     }
     add_role(&mut context, &swig, &root, &authority, actions);
-    // Known rent-routing gap: SignV2 currently permits the direct/nested close
-    // to send rent to a destination other than the configured claimer. Keep
-    // that case in the WSOL budget matrix so the separate rent-claimer fix
-    // makes this test fail until its expected result is changed to rejection.
-    // A passing test here proves budget accounting, not valid rent routing.
-    // Dedicated close already enforces its matching claimer.
-    let claimer = if matches!(path, ClosePath::Dedicated) {
-        destination
-    } else {
-        Pubkey::new_unique()
-    };
-    set_rent_claimer_with_ed25519(&mut context, &swig, &root, 0, claimer).unwrap();
+    // Keep the WSOL spend matrix independent of the rent-credit check.
+    set_rent_claimer_with_ed25519(&mut context, &swig, &root, 0, destination).unwrap();
     let source = Pubkey::new_unique();
     let token = spl_token::state::Account {
         mint: spl_token::native_mint::ID,
@@ -282,6 +272,221 @@ fn wsol_close_recurring_and_destination_limits() {
     for path in [ClosePath::Direct, ClosePath::Nested, ClosePath::Dedicated] {
         wsol_close_case(path, 500_000_000, Some(total), true, false);
         wsol_close_case(path, 500_000_000, Some(total), false, true);
+    }
+}
+
+// The public Ed25519 builder handles one inner instruction. Use its production
+// compact encoder for a single SignV2 containing both closes and the refund.
+#[test]
+fn sign_v2_requires_aggregate_rent_credit_at_batch_end() {
+    use swig_interface::{compact_instructions, swig};
+    use swig_state::{
+        action::{all::All, sol_limit::SolLimit},
+        IntoBytes,
+    };
+
+    for unrestricted in [false, true] {
+        let mut context = setup_test_context().unwrap();
+        context
+            .svm
+            .add_program_from_file(FIXTURE, "../target/deploy/test_program_authority.so")
+            .unwrap();
+        let root = Keypair::new();
+        let (swig, _) = create_swig_ed25519(&mut context, &root, rand::random()).unwrap();
+        let wallet =
+            Pubkey::find_program_address(&swig_wallet_address_seeds(swig.as_ref()), &program_id())
+                .0;
+        let delegate = Keypair::new();
+        let claimer = Pubkey::new_unique();
+        context.svm.airdrop(&claimer, 10_000_000).unwrap();
+        let rent = Rent::default();
+        let sources = [Pubkey::new_unique(), Pubkey::new_unique()];
+        let mut batch = Vec::new();
+        let mut owed = 0;
+        let native_reserve = rent.minimum_balance(165) + 50_000;
+        for (i, source) in sources.iter().enumerate() {
+            let mut data = vec![0; spl_token::state::Account::LEN];
+            let account = spl_token::state::Account {
+                mint: if i == 0 {
+                    spl_token::native_mint::ID
+                } else {
+                    Pubkey::new_unique()
+                },
+                is_native: if i == 0 {
+                    COption::Some(native_reserve)
+                } else {
+                    COption::None
+                },
+                amount: if i == 0 { 123_456 } else { 0 },
+                owner: wallet,
+                state: spl_token::state::AccountState::Initialized,
+                ..Default::default()
+            };
+            spl_token::state::Account::pack(account, &mut data).unwrap();
+            let program = if i == 0 {
+                spl_token::ID
+            } else {
+                // Token-2022 Account type, followed by ImmutableOwner (zero-length TLV).
+                data.extend_from_slice(&[2, 7, 0, 0, 0]);
+                spl_token_2022_interface::id()
+            };
+            let reserve = if i == 0 {
+                native_reserve
+            } else {
+                rent.minimum_balance(data.len())
+            };
+            owed += reserve;
+            context
+                .svm
+                .set_account(
+                    *source,
+                    Account {
+                        lamports: reserve + 123_456,
+                        data,
+                        owner: program,
+                        executable: false,
+                        rent_epoch: 0,
+                    },
+                )
+                .unwrap();
+            batch.push(if i == 0 {
+                Instruction {
+                    program_id: FIXTURE,
+                    accounts: vec![
+                        AccountMeta::new(*source, false),
+                        AccountMeta::new(wallet, true),
+                        AccountMeta::new_readonly(wallet, true),
+                        AccountMeta::new_readonly(program, false),
+                    ],
+                    data: b"closetok".to_vec(),
+                }
+            } else {
+                spl_token_2022_interface::instruction::close_account(
+                    &program,
+                    source,
+                    &wallet,
+                    &wallet,
+                    &[],
+                )
+                .unwrap()
+            });
+        }
+        let actions = if unrestricted {
+            vec![ClientAction::All(All {})]
+        } else {
+            vec![
+                ClientAction::ProgramAll(ProgramAll),
+                ClientAction::CloseSwigAuthority(CloseSwigAuthority),
+                // Authorize both the rent payment and the non-native account surplus
+                // so this fixture exercises the independent rent-recipient check.
+                ClientAction::SolLimit(SolLimit {
+                    amount: owed + 123_456,
+                }),
+                ClientAction::TokenLimit(TokenLimit {
+                    token_mint: spl_token::native_mint::ID.to_bytes(),
+                    current_amount: native_reserve + 123_456,
+                }),
+            ]
+        };
+        let role = 1;
+        let signer = &delegate;
+        add_role(&mut context, &swig, &root, signer, actions);
+        set_rent_claimer_with_ed25519(&mut context, &swig, signer, role, claimer).unwrap();
+        if unrestricted {
+            // A historically accepted wallet-PDA claimer can still sign ordinary batches.
+            use swig_state::{swig::Swig, tail::rent_claimer};
+            let original = context.svm.get_account(&swig).unwrap();
+            let mut legacy = original.clone();
+            let tail = Swig::split_parts_mut(&mut legacy.data).unwrap().tail;
+            let entry = rent_claimer::entry(&claimer.to_bytes());
+            let offset = tail
+                .windows(entry.len())
+                .position(|bytes| bytes == entry)
+                .unwrap();
+            tail[offset..offset + entry.len()]
+                .copy_from_slice(&rent_claimer::entry(&wallet.to_bytes()));
+            context.svm.set_account(swig, legacy).unwrap();
+            let transfer = spl_token::instruction::transfer(
+                &spl_token::ID,
+                &sources[0],
+                &sources[0],
+                &wallet,
+                &[],
+                1,
+            )
+            .unwrap();
+            let ix = SignV2Instruction::new_ed25519(swig, wallet, signer.pubkey(), transfer, role)
+                .unwrap();
+            send(&mut context, ix, signer).unwrap();
+            let ix = SignV2Instruction::new_ed25519(
+                swig,
+                wallet,
+                signer.pubkey(),
+                batch[0].clone(),
+                role,
+            )
+            .unwrap();
+            let source_before = context.svm.get_account(&sources[0]);
+            assert_error(
+                send(&mut context, ix, signer),
+                swig::error::SwigError::InvalidRentClaimerDestination as u32,
+            );
+            assert_eq!(context.svm.get_account(&sources[0]), source_before);
+            context.svm.set_account(swig, original).unwrap();
+        }
+        let keys = [sources[0], sources[1], wallet, swig, claimer];
+        let before = keys.map(|key| context.svm.get_account(&key));
+        for (payment, readonly_claimer) in [
+            (None, false),
+            (None, true),
+            (Some(owed - 1), false),
+            (Some(owed), false),
+        ] {
+            let mut instructions = batch.clone();
+            if let Some(payment) = payment {
+                instructions.push(solana_system_interface::instruction::transfer(
+                    &wallet, &claimer, payment,
+                ));
+            }
+            let base_accounts = vec![
+                AccountMeta::new(swig, false),
+                AccountMeta::new(wallet, false),
+                AccountMeta::new_readonly(signer.pubkey(), true),
+            ];
+            let (mut accounts, compact) =
+                compact_instructions(wallet, base_accounts, instructions).unwrap();
+            // A duplicate outer meta is a second view of the same refundable account.
+            accounts.push(AccountMeta::new(sources[1], false));
+            if readonly_claimer {
+                accounts.push(AccountMeta::new_readonly(claimer, false));
+            }
+            let payload = compact.into_bytes().unwrap();
+            let args =
+                swig::actions::sign_v2::SignV2Args::new(role, payload.len().try_into().unwrap());
+            let ix = Instruction {
+                program_id: program_id(),
+                accounts,
+                data: [args.into_bytes().unwrap(), &payload, &[2]].concat(),
+            };
+            let result = send(&mut context, ix, signer);
+            if payment == Some(owed) {
+                let meta = result.unwrap();
+                println!(
+                    "rent settlement unrestricted={unrestricted}: {} CU",
+                    meta.compute_units_consumed
+                );
+                assert_eq!(context.svm.get_balance(&claimer), Some(10_000_000 + owed));
+                for source in sources {
+                    assert_eq!(context.svm.get_balance(&source).unwrap_or(0), 0);
+                }
+            } else {
+                assert_error(
+                    result,
+                    swig::error::SwigError::InvalidRentClaimerDestination as u32,
+                );
+                assert_eq!(keys.map(|key| context.svm.get_account(&key)), before);
+            }
+        }
     }
 }
 

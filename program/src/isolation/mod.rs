@@ -14,14 +14,16 @@ mod snapshot;
 mod token;
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 pub use snapshot::IsolationGuard;
+pub(crate) use snapshot::Snapshots;
+pub(crate) use token::{is_token_account, is_token_program};
 
 use pinocchio::ProgramResult;
 
 const MAX_PROTECTED_TOKENS: usize = 4;
-const MAX_PROTECTED_SIGNERS: usize = 64;
+const MAX_PROTECTED_SIGNERS: usize = 32;
 const MAX_FROZEN: usize = 4;
 const MAX_CREATIONS: usize = 8;
 

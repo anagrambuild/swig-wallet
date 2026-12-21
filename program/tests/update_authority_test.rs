@@ -1733,3 +1733,278 @@ fn test_update_authority_secp256r1_instruction_building() -> anyhow::Result<()> 
 
     Ok(())
 }
+
+fn setup_used_recurring_role() -> anyhow::Result<(SwigTestContext, Keypair, Pubkey, Vec<u8>)> {
+    use swig_state::{
+        action::{
+            sol_recurring_limit::SolRecurringLimit, stake_recurring_limit::StakeRecurringLimit,
+            token_recurring_limit::TokenRecurringLimit,
+        },
+        role::RoleMut,
+    };
+    let mut context = setup_test_context()?;
+    let root = Keypair::new();
+    let delegate = Keypair::new();
+    let mint = [37; 32];
+    let (wallet, _) = create_swig_ed25519(&mut context, &root, rand::random())?;
+    add_authority_with_ed25519_root(
+        &mut context,
+        &wallet,
+        &root,
+        AuthorityConfig {
+            authority_type: AuthorityType::Ed25519,
+            authority: delegate.pubkey().as_ref(),
+        },
+        vec![
+            ClientAction::SolRecurringLimit(SolRecurringLimit {
+                recurring_amount: 100,
+                window: 10,
+                last_reset: 0,
+                current_amount: 100,
+            }),
+            ClientAction::StakeRecurringLimit(StakeRecurringLimit {
+                recurring_amount: 100,
+                window: 10,
+                last_reset: 0,
+                current_amount: 100,
+            }),
+            ClientAction::TokenRecurringLimit(TokenRecurringLimit {
+                token_mint: mint,
+                window: 10,
+                limit: 100,
+                current: 100,
+                last_reset: 0,
+            }),
+        ],
+    )?;
+    context.svm.warp_to_slot(20);
+    let mut account = context.svm.get_account(&wallet).unwrap();
+    let stored = {
+        let parts = Swig::split_parts_mut(&mut account.data).unwrap();
+        let role = Swig::get_mut_role(1, parts.roles).unwrap().unwrap();
+        RoleMut::get_action_mut::<SolRecurringLimit>(role.actions, &[])
+            .unwrap()
+            .unwrap()
+            .run(30, 20)
+            .unwrap();
+        RoleMut::get_action_mut::<StakeRecurringLimit>(role.actions, &[])
+            .unwrap()
+            .unwrap()
+            .run(40, 20)
+            .unwrap();
+        RoleMut::get_action_mut::<TokenRecurringLimit>(role.actions, &mint)
+            .unwrap()
+            .unwrap()
+            .run(50, 20)
+            .unwrap();
+        role.actions.to_vec()
+    };
+    context.svm.set_account(wallet, account)?;
+    Ok((context, root, wallet, stored))
+}
+
+#[test]
+fn append_preserves_runtime_recurring_state_and_still_rejects_used_new_grants() -> anyhow::Result<()>
+{
+    use swig_state::action::token_recurring_limit::TokenRecurringLimit;
+    let (mut context, root, wallet, stored) = setup_used_recurring_role()?;
+    for valid in [false, true] {
+        let actions = if valid {
+            vec![ClientAction::SolLimit(SolLimit { amount: 7 })]
+        } else {
+            vec![ClientAction::TokenRecurringLimit(TokenRecurringLimit {
+                token_mint: [38; 32],
+                window: 10,
+                limit: 100,
+                current: 1,
+                last_reset: 20,
+            })]
+        };
+        let ix = UpdateAuthorityInstruction::new_with_ed25519_authority(
+            wallet,
+            context.default_payer.pubkey(),
+            root.pubkey(),
+            0,
+            1,
+            UpdateAuthorityData::AddActions(actions),
+        )?;
+        let tx = solana_sdk::transaction::Transaction::new_signed_with_payer(
+            &[ix],
+            Some(&context.default_payer.pubkey()),
+            &[&context.default_payer, &root],
+            context.svm.latest_blockhash(),
+        );
+        let before = context.svm.get_account(&wallet).unwrap();
+        let result = context.svm.send_transaction(tx);
+        if valid {
+            assert!(result.is_ok(), "{result:?}");
+            let account = context.svm.get_account(&wallet).unwrap();
+            let roles = SwigWithRoles::from_bytes(&account.data).unwrap();
+            let role = roles.get_role(1).unwrap().unwrap();
+            assert_eq!(&role.actions[..stored.len()], stored);
+            assert_eq!(role.get_action::<SolLimit>(&[]).unwrap().unwrap().amount, 7);
+        } else {
+            assert_eq!(
+                result.unwrap_err().err,
+                solana_sdk::transaction::TransactionError::InstructionError(
+                    0,
+                    solana_sdk::instruction::InstructionError::InvalidInstructionData
+                )
+            );
+            assert_eq!(context.svm.get_account(&wallet).unwrap(), before);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn removing_another_permission_preserves_used_recurring_grants() -> anyhow::Result<()> {
+    use swig_state::action::{
+        sol_recurring_limit::SolRecurringLimit, stake_recurring_limit::StakeRecurringLimit,
+        token_recurring_limit::TokenRecurringLimit,
+    };
+
+    for operation in [
+        UpdateAuthorityData::RemoveActionsByType(vec![Permission::StakeRecurringLimit as u8]),
+        UpdateAuthorityData::RemoveActionsByIndex(vec![1]),
+    ] {
+        let (mut context, root, wallet, _) = setup_used_recurring_role()?;
+        let before = context.svm.get_account(&wallet).unwrap();
+        let before_roles = SwigWithRoles::from_bytes(&before.data).unwrap();
+        let before_role = before_roles.get_role(1).unwrap().unwrap();
+        let ix = UpdateAuthorityInstruction::new_with_ed25519_authority(
+            wallet,
+            context.default_payer.pubkey(),
+            root.pubkey(),
+            0,
+            1,
+            operation,
+        )?;
+        let tx = solana_sdk::transaction::Transaction::new_signed_with_payer(
+            &[ix],
+            Some(&context.default_payer.pubkey()),
+            &[&context.default_payer, &root],
+            context.svm.latest_blockhash(),
+        );
+        let result = context.svm.send_transaction(tx);
+        assert!(result.is_ok(), "{result:?}");
+        let after = context.svm.get_account(&wallet).unwrap();
+        let after_roles = SwigWithRoles::from_bytes(&after.data).unwrap();
+        let after_role = after_roles.get_role(1).unwrap().unwrap();
+        assert_eq!(after_role.position.num_actions(), 2);
+        assert!(after_role
+            .get_action::<StakeRecurringLimit>(&[])
+            .unwrap()
+            .is_none());
+        assert_eq!(
+            after_role
+                .get_action::<SolRecurringLimit>(&[])
+                .unwrap()
+                .unwrap()
+                .into_bytes()
+                .unwrap(),
+            before_role
+                .get_action::<SolRecurringLimit>(&[])
+                .unwrap()
+                .unwrap()
+                .into_bytes()
+                .unwrap(),
+        );
+        assert_eq!(
+            after_role
+                .get_action::<TokenRecurringLimit>(&[37; 32])
+                .unwrap()
+                .unwrap()
+                .into_bytes()
+                .unwrap(),
+            before_role
+                .get_action::<TokenRecurringLimit>(&[37; 32])
+                .unwrap()
+                .unwrap()
+                .into_bytes()
+                .unwrap(),
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn append_rejects_malformed_stored_recurring_grants_without_changing_wallet() -> anyhow::Result<()>
+{
+    use swig_state::{
+        action::{
+            sol_recurring_limit::SolRecurringLimit, stake_recurring_limit::StakeRecurringLimit,
+            token_recurring_limit::TokenRecurringLimit,
+        },
+        role::RoleMut,
+    };
+
+    for permission in [
+        Permission::SolRecurringLimit,
+        Permission::StakeRecurringLimit,
+        Permission::TokenRecurringLimit,
+    ] {
+        for (window, remaining) in [(0, 50), (10, 101)] {
+            let (mut context, root, wallet, _) = setup_used_recurring_role()?;
+            let mut account = context.svm.get_account(&wallet).unwrap();
+            {
+                let parts = Swig::split_parts_mut(&mut account.data).unwrap();
+                let role = Swig::get_mut_role(1, parts.roles).unwrap().unwrap();
+                match permission {
+                    Permission::SolRecurringLimit => {
+                        let limit = RoleMut::get_action_mut::<SolRecurringLimit>(role.actions, &[])
+                            .unwrap()
+                            .unwrap();
+                        limit.window = window;
+                        limit.current_amount = remaining;
+                    },
+                    Permission::StakeRecurringLimit => {
+                        let limit =
+                            RoleMut::get_action_mut::<StakeRecurringLimit>(role.actions, &[])
+                                .unwrap()
+                                .unwrap();
+                        limit.window = window;
+                        limit.current_amount = remaining;
+                    },
+                    Permission::TokenRecurringLimit => {
+                        let limit =
+                            RoleMut::get_action_mut::<TokenRecurringLimit>(role.actions, &[37; 32])
+                                .unwrap()
+                                .unwrap();
+                        limit.window = window;
+                        limit.current = remaining;
+                    },
+                    _ => anyhow::bail!("unexpected recurring permission"),
+                }
+            }
+            context.svm.set_account(wallet, account.clone())?;
+            let ix = UpdateAuthorityInstruction::new_with_ed25519_authority(
+                wallet,
+                context.default_payer.pubkey(),
+                root.pubkey(),
+                0,
+                1,
+                UpdateAuthorityData::AddActions(vec![ClientAction::SolLimit(SolLimit {
+                    amount: 7,
+                })]),
+            )?;
+            let tx = solana_sdk::transaction::Transaction::new_signed_with_payer(
+                &[ix],
+                Some(&context.default_payer.pubkey()),
+                &[&context.default_payer, &root],
+                context.svm.latest_blockhash(),
+            );
+            let result = context.svm.send_transaction(tx);
+            assert_eq!(
+                result.unwrap_err().err,
+                solana_sdk::transaction::TransactionError::InstructionError(
+                    0,
+                    solana_sdk::instruction::InstructionError::InvalidInstructionData,
+                ),
+                "{permission:?}, window={window}, remaining={remaining}",
+            );
+            assert_eq!(context.svm.get_account(&wallet).unwrap(), account);
+        }
+    }
+    Ok(())
+}

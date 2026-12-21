@@ -206,12 +206,47 @@ pub fn close_sub_account_v1(
     let parts = Swig::split_parts_mut(swig_data)?;
     let child_role = Swig::get_mut_role(close.args.sub_account_role_id, parts.roles)?
         .ok_or(SwigError::InvalidAuthorityNotFoundByRoleId)?;
-    let child = RoleMut::get_action_mut::<SubAccount>(
-        child_role.actions,
-        ctx.accounts.sub_account.key().as_ref(),
-    )?
-    .ok_or(SwigError::InvalidSeedSubAccount)?;
-    child.sub_account = CLOSED_SUB_ACCOUNT;
-    child.enabled = false;
+    // The first decrement materialized the count from legacy records before
+    // tombstoning. Each duplicate record contributed one to that same count.
+    let mut removed = 0i32;
+    let mut cursor = 0;
+    while cursor < child_role.actions.len() {
+        use swig_state::{
+            action::{Action, Permission},
+            TransmutableMut,
+        };
+        let header_end = cursor + Action::LEN;
+        let header = unsafe {
+            Action::load_unchecked(
+                child_role
+                    .actions
+                    .get(cursor..header_end)
+                    .ok_or(ProgramError::InvalidAccountData)?,
+            )?
+        };
+        let end = header_end + usize::from(header.length());
+        if end != header.boundary() as usize || end > child_role.actions.len() {
+            return Err(ProgramError::InvalidAccountData);
+        }
+        if header.permission()? == Permission::SubAccount {
+            let binding = unsafe {
+                SubAccount::load_mut_unchecked(&mut child_role.actions[header_end..end])?
+            };
+            if binding.sub_account == *ctx.accounts.sub_account.key() {
+                binding.sub_account = CLOSED_SUB_ACCOUNT;
+                binding.enabled = false;
+                removed = removed
+                    .checked_add(1)
+                    .ok_or(ProgramError::ArithmeticOverflow)?;
+            }
+        }
+        cursor = end;
+    }
+    if removed == 0 {
+        return Err(SwigError::InvalidSeedSubAccount.into());
+    }
+    if removed > 1 {
+        adjust_active_count(ctx.accounts.swig, ctx.accounts.payer, 1 - removed)?;
+    }
     Ok(())
 }

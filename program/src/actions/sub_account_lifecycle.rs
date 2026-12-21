@@ -76,7 +76,7 @@ pub(crate) fn active_count_for_close(data: &[u8]) -> Result<u32, ProgramError> {
 pub(crate) fn adjust_active_count(
     swig_account: &AccountInfo,
     payer: &AccountInfo,
-    delta: i8,
+    delta: i32,
 ) -> Result<(), ProgramError> {
     let (saved_tail, current, had_entry, old_len) = {
         let data = unsafe { swig_account.borrow_data_unchecked() };
@@ -110,7 +110,7 @@ pub(crate) fn adjust_active_count(
             .ok_or(SwigError::StateError)?
     } else {
         current
-            .checked_sub(delta.unsigned_abs() as u32)
+            .checked_sub(delta.unsigned_abs())
             .ok_or(SwigError::ActiveSubAccountCountUnderflow)?
     };
 

@@ -7,5 +7,6 @@ pub mod ottersec;
 pub mod program;
 pub mod proposal;
 pub mod release;
+pub mod signer;
 pub mod transactions;
 pub mod verification;
