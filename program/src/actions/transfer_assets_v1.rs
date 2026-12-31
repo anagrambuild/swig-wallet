@@ -99,7 +99,8 @@ fn spl_tail_start(
             AuthorityType::Secp256k1
             | AuthorityType::Falcon512
             | AuthorityType::Winternitz
-            | AuthorityType::Xmss => accounts
+            | AuthorityType::Xmss
+            | AuthorityType::MlDsa44 => accounts
                 .get(FIXED_ACCOUNT_COUNT)
                 .filter(|account| account.key() == &crate::ID)
                 .map(|_| FIXED_ACCOUNT_COUNT as u8),

@@ -259,6 +259,12 @@ pub enum SwigAuthenticateError {
     PermissionDeniedXmssInvalidSignatureAge,
     /// XMSS leaf has already been used
     PermissionDeniedXmssLeafReused,
+    /// Invalid ML-DSA-44 signature
+    PermissionDeniedMlDsa44InvalidSignature,
+    /// ML-DSA-44 signature age is invalid
+    PermissionDeniedMlDsa44InvalidSignatureAge,
+    /// ML-DSA-44 signature has been reused
+    PermissionDeniedMlDsa44SignatureReused,
 }
 
 impl From<SwigStateError> for ProgramError {
