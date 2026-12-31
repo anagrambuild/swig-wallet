@@ -243,6 +243,22 @@ pub enum SwigAuthenticateError {
     PermissionDeniedProgramExecInvalidWalletAccount,
     /// Program execution cannot be the Swig program
     PermissionDeniedProgramExecCannotBeSwig,
+    /// Invalid Falcon-512 signature
+    PermissionDeniedFalcon512InvalidSignature,
+    /// Falcon-512 signature age is invalid
+    PermissionDeniedFalcon512InvalidSignatureAge,
+    /// Falcon-512 signature has been reused
+    PermissionDeniedFalcon512SignatureReused,
+    /// Invalid Winternitz signature
+    PermissionDeniedWinternitzInvalidSignature,
+    /// Winternitz signature age is invalid
+    PermissionDeniedWinternitzInvalidSignatureAge,
+    /// Invalid XMSS signature
+    PermissionDeniedXmssInvalidSignature,
+    /// XMSS signature age is invalid
+    PermissionDeniedXmssInvalidSignatureAge,
+    /// XMSS leaf has already been used
+    PermissionDeniedXmssLeafReused,
 }
 
 impl From<SwigStateError> for ProgramError {

@@ -14,9 +14,12 @@ use crate::{
     action::{program_scope::ProgramScope, Action, ActionLoader, Actionable},
     authority::{
         ed25519::{ED25519Authority, Ed25519SessionAuthority},
+        falcon512::{Falcon512Authority, Falcon512SessionAuthority},
         programexec::{session::ProgramExecSessionAuthority, ProgramExecAuthority},
         secp256k1::{Secp256k1Authority, Secp256k1SessionAuthority},
         secp256r1::{Secp256r1Authority, Secp256r1SessionAuthority},
+        winternitz::{WinternitzAuthority, WinternitzSessionAuthority},
+        xmss::{XmssAuthority, XmssSessionAuthority},
         Authority, AuthorityInfo, AuthorityType,
     },
     role::{Position, Role, RoleMut},
@@ -461,6 +464,50 @@ impl<'a> SwigBuilder<'a> {
                 )?;
                 ProgramExecSessionAuthority::LEN
             },
+            AuthorityType::Falcon512 => {
+                Falcon512Authority::set_into_bytes(
+                    authority_data,
+                    &mut self.role_buffer[auth_offset..auth_offset + Falcon512Authority::LEN],
+                )?;
+                Falcon512Authority::LEN
+            },
+            AuthorityType::Falcon512Session => {
+                Falcon512SessionAuthority::set_into_bytes(
+                    authority_data,
+                    &mut self.role_buffer
+                        [auth_offset..auth_offset + Falcon512SessionAuthority::LEN],
+                )?;
+                Falcon512SessionAuthority::LEN
+            },
+            AuthorityType::Winternitz => {
+                WinternitzAuthority::set_into_bytes(
+                    authority_data,
+                    &mut self.role_buffer[auth_offset..auth_offset + WinternitzAuthority::LEN],
+                )?;
+                WinternitzAuthority::LEN
+            },
+            AuthorityType::WinternitzSession => {
+                WinternitzSessionAuthority::set_into_bytes(
+                    authority_data,
+                    &mut self.role_buffer
+                        [auth_offset..auth_offset + WinternitzSessionAuthority::LEN],
+                )?;
+                WinternitzSessionAuthority::LEN
+            },
+            AuthorityType::Xmss => {
+                XmssAuthority::set_into_bytes(
+                    authority_data,
+                    &mut self.role_buffer[auth_offset..auth_offset + XmssAuthority::LEN],
+                )?;
+                XmssAuthority::LEN
+            },
+            AuthorityType::XmssSession => {
+                XmssSessionAuthority::set_into_bytes(
+                    authority_data,
+                    &mut self.role_buffer[auth_offset..auth_offset + XmssSessionAuthority::LEN],
+                )?;
+                XmssSessionAuthority::LEN
+            },
             _ => return Err(SwigStateError::InvalidAuthorityData.into()),
         };
         if matches!(
@@ -737,6 +784,22 @@ impl Swig {
             AuthorityType::ProgramExecSession => unsafe {
                 ProgramExecSessionAuthority::load_mut_unchecked(authority)?
             },
+            AuthorityType::Falcon512 => unsafe {
+                Falcon512Authority::load_mut_unchecked(authority)?
+            },
+            AuthorityType::Falcon512Session => unsafe {
+                Falcon512SessionAuthority::load_mut_unchecked(authority)?
+            },
+            AuthorityType::Winternitz => unsafe {
+                WinternitzAuthority::load_mut_unchecked(authority)?
+            },
+            AuthorityType::WinternitzSession => unsafe {
+                WinternitzSessionAuthority::load_mut_unchecked(authority)?
+            },
+            AuthorityType::Xmss => unsafe { XmssAuthority::load_mut_unchecked(authority)? },
+            AuthorityType::XmssSession => unsafe {
+                XmssSessionAuthority::load_mut_unchecked(authority)?
+            },
             _ => return Err(ProgramError::InvalidAccountData),
         };
 
@@ -851,6 +914,36 @@ impl<'a> SwigWithRoles<'a> {
                         self.roles.get_unchecked(offset..offset + auth_len),
                     )?
                 },
+                AuthorityType::Falcon512 => unsafe {
+                    Falcon512Authority::load_unchecked(
+                        self.roles.get_unchecked(offset..offset + auth_len),
+                    )?
+                },
+                AuthorityType::Falcon512Session => unsafe {
+                    Falcon512SessionAuthority::load_unchecked(
+                        self.roles.get_unchecked(offset..offset + auth_len),
+                    )?
+                },
+                AuthorityType::Winternitz => unsafe {
+                    WinternitzAuthority::load_unchecked(
+                        self.roles.get_unchecked(offset..offset + auth_len),
+                    )?
+                },
+                AuthorityType::WinternitzSession => unsafe {
+                    WinternitzSessionAuthority::load_unchecked(
+                        self.roles.get_unchecked(offset..offset + auth_len),
+                    )?
+                },
+                AuthorityType::Xmss => unsafe {
+                    XmssAuthority::load_unchecked(
+                        self.roles.get_unchecked(offset..offset + auth_len),
+                    )?
+                },
+                AuthorityType::XmssSession => unsafe {
+                    XmssSessionAuthority::load_unchecked(
+                        self.roles.get_unchecked(offset..offset + auth_len),
+                    )?
+                },
                 _ => return Err(ProgramError::InvalidAccountData),
             };
 
@@ -918,6 +1011,36 @@ impl<'a> SwigWithRoles<'a> {
                         },
                         AuthorityType::ProgramExecSession => unsafe {
                             ProgramExecSessionAuthority::load_unchecked(self.roles.get_unchecked(
+                                offset..offset + position.authority_length() as usize,
+                            ))?
+                        },
+                        AuthorityType::Falcon512 => unsafe {
+                            Falcon512Authority::load_unchecked(self.roles.get_unchecked(
+                                offset..offset + position.authority_length() as usize,
+                            ))?
+                        },
+                        AuthorityType::Falcon512Session => unsafe {
+                            Falcon512SessionAuthority::load_unchecked(self.roles.get_unchecked(
+                                offset..offset + position.authority_length() as usize,
+                            ))?
+                        },
+                        AuthorityType::Winternitz => unsafe {
+                            WinternitzAuthority::load_unchecked(self.roles.get_unchecked(
+                                offset..offset + position.authority_length() as usize,
+                            ))?
+                        },
+                        AuthorityType::WinternitzSession => unsafe {
+                            WinternitzSessionAuthority::load_unchecked(self.roles.get_unchecked(
+                                offset..offset + position.authority_length() as usize,
+                            ))?
+                        },
+                        AuthorityType::Xmss => unsafe {
+                            XmssAuthority::load_unchecked(self.roles.get_unchecked(
+                                offset..offset + position.authority_length() as usize,
+                            ))?
+                        },
+                        AuthorityType::XmssSession => unsafe {
+                            XmssSessionAuthority::load_unchecked(self.roles.get_unchecked(
                                 offset..offset + position.authority_length() as usize,
                             ))?
                         },
