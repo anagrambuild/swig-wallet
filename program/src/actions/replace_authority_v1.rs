@@ -24,7 +24,6 @@ use swig_state::{
     authority::{
         ed25519::{ED25519Authority, Ed25519SessionAuthority},
         falcon512::{prepare_into_storage, Falcon512Authority, Falcon512SessionAuthority},
-        mldsa44::{MlDsa44Authority, MlDsa44SessionAuthority},
         secp256k1::{compress, Secp256k1Authority, Secp256k1SessionAuthority},
         secp256r1::{Secp256r1Authority, Secp256r1SessionAuthority},
         winternitz::{WinternitzAuthority, WinternitzSessionAuthority, WINTERNITZ_PUBKEY_LEN},
@@ -106,7 +105,7 @@ impl<'a> ReplaceAuthorityV1<'a> {
         }
 
         let new_authority_len = args.new_authority_len as usize;
-        if !matches!(new_authority_len, 32 | 33 | 41 | 64 | 897 | 1024 | 1312) {
+        if !matches!(new_authority_len, 32 | 33 | 41 | 64 | 897 | 1024) {
             return Err(SwigError::ReplaceAuthorityInvalidSignerLength.into());
         }
 
@@ -243,8 +242,6 @@ fn replace_target_signer(
                     | AuthorityType::WinternitzSession
                     | AuthorityType::Xmss
                     | AuthorityType::XmssSession
-                    | AuthorityType::MlDsa44
-                    | AuthorityType::MlDsa44Session
             ) {
                 return Err(SwigError::UnsupportedReplaceAuthorityType.into());
             }
@@ -265,9 +262,6 @@ fn replace_target_signer(
                 },
                 AuthorityType::Xmss | AuthorityType::XmssSession => {
                     new_authority.len() == XMSS_PUBKEY_LEN
-                },
-                AuthorityType::MlDsa44 | AuthorityType::MlDsa44Session => {
-                    new_authority.len() == 1312
                 },
                 _ => unreachable!(),
             };
@@ -584,54 +578,6 @@ fn replace_target_signer(
                     reject_same_signer(&authority.public_key, &new_signer)?;
                     authority.public_key = new_signer;
                     authority.used_leaves = [0; 32];
-                    authority.session_key = [0; 32];
-                    authority.current_session_expiration = 0;
-                },
-                AuthorityType::MlDsa44 => {
-                    let new_signer: [u8; 1312] = new_authority
-                        .try_into()
-                        .map_err(|_| SwigError::ReplaceAuthorityInvalidSignerLength)?;
-                    let authority_end = authority_start + MlDsa44Authority::LEN;
-                    let authority = unsafe {
-                        MlDsa44Authority::load_mut_unchecked(
-                            &mut swig_roles[authority_start..authority_end],
-                        )?
-                    };
-                    verify_program_exec_replacement_proof(
-                        program_exec_proof,
-                        swig_key,
-                        acting_role_id,
-                        target_role_id,
-                        target_signer_type,
-                        &authority.public_key,
-                        &new_signer,
-                    )?;
-                    reject_same_signer(&authority.public_key, &new_signer)?;
-                    authority.public_key = new_signer;
-                    authority.signature_odometer = 0;
-                },
-                AuthorityType::MlDsa44Session => {
-                    let new_signer: [u8; 1312] = new_authority
-                        .try_into()
-                        .map_err(|_| SwigError::ReplaceAuthorityInvalidSignerLength)?;
-                    let authority_end = authority_start + MlDsa44SessionAuthority::LEN;
-                    let authority = unsafe {
-                        MlDsa44SessionAuthority::load_mut_unchecked(
-                            &mut swig_roles[authority_start..authority_end],
-                        )?
-                    };
-                    verify_program_exec_replacement_proof(
-                        program_exec_proof,
-                        swig_key,
-                        acting_role_id,
-                        target_role_id,
-                        target_signer_type,
-                        &authority.public_key,
-                        &new_signer,
-                    )?;
-                    reject_same_signer(&authority.public_key, &new_signer)?;
-                    authority.public_key = new_signer;
-                    authority.signature_odometer = 0;
                     authority.session_key = [0; 32];
                     authority.current_session_expiration = 0;
                 },

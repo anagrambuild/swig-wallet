@@ -8,7 +8,6 @@
 pub mod counter;
 pub mod ed25519;
 pub mod falcon512;
-pub mod mldsa44;
 pub mod pq;
 pub mod programexec;
 pub mod secp256k1;
@@ -20,7 +19,6 @@ use std::any::Any;
 
 use ed25519::{ED25519Authority, Ed25519SessionAuthority};
 use falcon512::{Falcon512Authority, Falcon512SessionAuthority};
-use mldsa44::{MlDsa44Authority, MlDsa44SessionAuthority};
 use pinocchio::{account_info::AccountInfo, program_error::ProgramError};
 use programexec::{session::ProgramExecSessionAuthority, ProgramExecAuthority};
 use secp256k1::{Secp256k1Authority, Secp256k1SessionAuthority};
@@ -172,10 +170,6 @@ pub enum AuthorityType {
     Xmss,
     /// Session-based post-quantum XMSS (256-leaf) authority
     XmssSession,
-    /// Post-quantum ML-DSA-44 (FIPS 204) authority
-    MlDsa44,
-    /// Session-based post-quantum ML-DSA-44 (FIPS 204) authority
-    MlDsa44Session,
 }
 
 impl TryFrom<u16> for AuthorityType {
@@ -199,8 +193,6 @@ impl TryFrom<u16> for AuthorityType {
             12 => Ok(AuthorityType::WinternitzSession),
             13 => Ok(AuthorityType::Xmss),
             14 => Ok(AuthorityType::XmssSession),
-            15 => Ok(AuthorityType::MlDsa44),
-            16 => Ok(AuthorityType::MlDsa44Session),
             _ => Err(ProgramError::InvalidInstructionData),
         }
     }
@@ -232,8 +224,6 @@ pub const fn authority_type_to_length(
         AuthorityType::WinternitzSession => Ok(WinternitzSessionAuthority::LEN),
         AuthorityType::Xmss => Ok(XmssAuthority::LEN),
         AuthorityType::XmssSession => Ok(XmssSessionAuthority::LEN),
-        AuthorityType::MlDsa44 => Ok(MlDsa44Authority::LEN),
-        AuthorityType::MlDsa44Session => Ok(MlDsa44SessionAuthority::LEN),
         _ => Err(ProgramError::InvalidInstructionData),
     }
 }

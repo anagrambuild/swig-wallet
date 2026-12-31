@@ -294,7 +294,6 @@ pub unsafe fn build_restricted_keys<'a>(
             | AuthorityType::Falcon512
             | AuthorityType::Winternitz
             | AuthorityType::Xmss
-            | AuthorityType::MlDsa44
     ) {
         restricted_keys_storage[0].write(payer_key);
         Ok(core::slice::from_raw_parts(

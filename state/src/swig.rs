@@ -15,7 +15,6 @@ use crate::{
     authority::{
         ed25519::{ED25519Authority, Ed25519SessionAuthority},
         falcon512::{Falcon512Authority, Falcon512SessionAuthority},
-        mldsa44::{MlDsa44Authority, MlDsa44SessionAuthority},
         programexec::{session::ProgramExecSessionAuthority, ProgramExecAuthority},
         secp256k1::{Secp256k1Authority, Secp256k1SessionAuthority},
         secp256r1::{Secp256r1Authority, Secp256r1SessionAuthority},
@@ -509,20 +508,6 @@ impl<'a> SwigBuilder<'a> {
                 )?;
                 XmssSessionAuthority::LEN
             },
-            AuthorityType::MlDsa44 => {
-                MlDsa44Authority::set_into_bytes(
-                    authority_data,
-                    &mut self.role_buffer[auth_offset..auth_offset + MlDsa44Authority::LEN],
-                )?;
-                MlDsa44Authority::LEN
-            },
-            AuthorityType::MlDsa44Session => {
-                MlDsa44SessionAuthority::set_into_bytes(
-                    authority_data,
-                    &mut self.role_buffer[auth_offset..auth_offset + MlDsa44SessionAuthority::LEN],
-                )?;
-                MlDsa44SessionAuthority::LEN
-            },
             _ => return Err(SwigStateError::InvalidAuthorityData.into()),
         };
         if matches!(
@@ -815,10 +800,6 @@ impl Swig {
             AuthorityType::XmssSession => unsafe {
                 XmssSessionAuthority::load_mut_unchecked(authority)?
             },
-            AuthorityType::MlDsa44 => unsafe { MlDsa44Authority::load_mut_unchecked(authority)? },
-            AuthorityType::MlDsa44Session => unsafe {
-                MlDsa44SessionAuthority::load_mut_unchecked(authority)?
-            },
             _ => return Err(ProgramError::InvalidAccountData),
         };
 
@@ -963,16 +944,6 @@ impl<'a> SwigWithRoles<'a> {
                         self.roles.get_unchecked(offset..offset + auth_len),
                     )?
                 },
-                AuthorityType::MlDsa44 => unsafe {
-                    MlDsa44Authority::load_unchecked(
-                        self.roles.get_unchecked(offset..offset + auth_len),
-                    )?
-                },
-                AuthorityType::MlDsa44Session => unsafe {
-                    MlDsa44SessionAuthority::load_unchecked(
-                        self.roles.get_unchecked(offset..offset + auth_len),
-                    )?
-                },
                 _ => return Err(ProgramError::InvalidAccountData),
             };
 
@@ -1070,16 +1041,6 @@ impl<'a> SwigWithRoles<'a> {
                         },
                         AuthorityType::XmssSession => unsafe {
                             XmssSessionAuthority::load_unchecked(self.roles.get_unchecked(
-                                offset..offset + position.authority_length() as usize,
-                            ))?
-                        },
-                        AuthorityType::MlDsa44 => unsafe {
-                            MlDsa44Authority::load_unchecked(self.roles.get_unchecked(
-                                offset..offset + position.authority_length() as usize,
-                            ))?
-                        },
-                        AuthorityType::MlDsa44Session => unsafe {
-                            MlDsa44SessionAuthority::load_unchecked(self.roles.get_unchecked(
                                 offset..offset + position.authority_length() as usize,
                             ))?
                         },

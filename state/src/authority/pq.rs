@@ -1,7 +1,7 @@
 //! Shared post-quantum authentication helpers.
 //!
 //! Provides domain-separated SHA-256 payload hashing and slot-age validation
-//! used by Falcon-512, Winternitz, XMSS, and ML-DSA-44 authorities.
+//! used by Falcon-512, Winternitz, and XMSS authorities.
 
 #[cfg(target_os = "solana")]
 use pinocchio::syscalls::sol_sha256;

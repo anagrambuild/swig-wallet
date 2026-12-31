@@ -2944,18 +2944,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "fips204"
-version = "0.4.6"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c9fb5a367b9846933e271a3c2a992930743f82ae5e8cb7faa780715a80fa0b15"
-dependencies = [
- "rand_core 0.6.4",
- "sha2 0.10.8",
- "sha3",
- "zeroize",
-]
-
-[[package]]
 name = "five8"
 version = "1.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -7728,15 +7716,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "solana-ml-dsa"
-version = "0.1.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a3b2840a15081fc4be37b89d0bb5f38e37816db317eda08a9304ecc6143d736f"
-dependencies = [
- "solana-shake",
-]
-
-[[package]]
 name = "solana-msg"
 version = "2.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -10553,7 +10532,6 @@ name = "swig-state"
 version = "3.0.0"
 dependencies = [
  "agave-precompiles 3.1.11",
- "fips204",
  "hex",
  "libsecp256k1 0.7.2",
  "murmur3",
@@ -10567,7 +10545,6 @@ dependencies = [
  "sha2 0.10.8",
  "solana-curve25519 3.1.11",
  "solana-falcon512",
- "solana-ml-dsa",
  "solana-secp256r1-program",
  "solana-winternitz",
  "solana-xmss",
