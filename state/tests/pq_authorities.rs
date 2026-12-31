@@ -1,6 +1,8 @@
 //! Cryptographic end-to-end tests for post-quantum authorities:
-//! Falcon-512, Winternitz (rotate-on-sign), and XMSS (256-leaf bitmap).
+//! Falcon-512, Winternitz (rotate-on-sign), XMSS (256-leaf bitmap), and ML-DSA-44.
 
+use fips204::ml_dsa_44;
+use fips204::traits::{SerDes, Signer};
 use pqcrypto_falcon::falcon512;
 use pqcrypto_traits::sign::{DetachedSignature, PublicKey};
 use swig_state::{
@@ -8,6 +10,10 @@ use swig_state::{
         falcon512::{
             CreateFalcon512SessionAuthority, Falcon512Authority, Falcon512SessionAuthority,
             FALCON512_DOMAIN,
+        },
+        mldsa44::{
+            CreateMlDsa44SessionAuthority, MlDsa44Authority, MlDsa44SessionAuthority,
+            MLDSA44_DOMAIN,
         },
         pq::hash_pq_payload,
         winternitz::{
@@ -226,4 +232,76 @@ fn test_xmss_authority_leaf_bitmap_and_replay_protection() {
 
     auth.authenticate_with_role_id(role_id, &[], &payload2, msg2, slot + 3)
         .expect("xmss leaf 1 should succeed");
+}
+
+#[test]
+fn test_mldsa44_authority_auth_and_replay_protection() {
+    let (pk, sk) = ml_dsa_44::try_keygen().unwrap();
+    let pk_bytes = pk.into_bytes();
+    assert_eq!(pk_bytes.len(), 1312);
+
+    let mut buf = vec![0u8; MlDsa44Authority::LEN];
+    MlDsa44Authority::set_into_bytes(&pk_bytes, &mut buf).unwrap();
+    let auth = unsafe { MlDsa44Authority::load_mut_unchecked(&mut buf).unwrap() };
+    assert_eq!(auth.authority_type(), AuthorityType::MlDsa44);
+    assert!(auth.match_data(&pk_bytes));
+    assert_eq!(auth.signature_odometer(), Some(0));
+
+    let role_id = 9u32;
+    let slot = 2_000u64;
+    let counter = 1u32;
+    let data_payload = b"mldsa44-payload";
+    let digest = hash_pq_payload(
+        MLDSA44_DOMAIN,
+        role_id,
+        data_payload,
+        &[],
+        slot,
+        &counter.to_le_bytes(),
+    )
+    .unwrap();
+
+    let sig = sk.try_sign(&digest, &[]).unwrap();
+    assert_eq!(sig.len(), 2420);
+
+    let mut authority_payload = Vec::new();
+    authority_payload.extend_from_slice(&slot.to_le_bytes());
+    authority_payload.extend_from_slice(&counter.to_le_bytes());
+    authority_payload.extend_from_slice(&sig);
+
+    assert!(auth
+        .authenticate_with_role_id(
+            role_id + 1,
+            &[],
+            &authority_payload,
+            data_payload,
+            slot + 10
+        )
+        .is_err());
+    auth.authenticate_with_role_id(role_id, &[], &authority_payload, data_payload, slot + 10)
+        .expect("valid ml-dsa-44 signature should succeed");
+    assert_eq!(auth.signature_odometer(), Some(1));
+
+    // Replaying the same payload fails.
+    assert!(auth
+        .authenticate_with_role_id(role_id, &[], &authority_payload, data_payload, slot + 10)
+        .is_err());
+
+    // Session authority creation sanity check.
+    let create = CreateMlDsa44SessionAuthority::new(pk_bytes, [9u8; 32], 1000);
+    let mut sbuf = vec![0u8; MlDsa44SessionAuthority::LEN];
+    MlDsa44SessionAuthority::set_into_bytes(create.into_bytes().unwrap(), &mut sbuf).unwrap();
+    let sauth = unsafe { MlDsa44SessionAuthority::load_mut_unchecked(&mut sbuf).unwrap() };
+    assert!(sauth.session_based());
+
+    let create_w = CreateWinternitzSessionAuthority::new([0u8; 41], [9u8; 32], 1000);
+    assert_eq!(
+        create_w.into_bytes().unwrap().len(),
+        CreateWinternitzSessionAuthority::LEN
+    );
+    let create_x = CreateXmssSessionAuthority::new([0u8; 41], [9u8; 32], 1000);
+    assert_eq!(
+        create_x.into_bytes().unwrap().len(),
+        CreateXmssSessionAuthority::LEN
+    );
 }

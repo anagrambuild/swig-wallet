@@ -1,4 +1,5 @@
 pub mod falcon512;
+pub mod mldsa44;
 pub(crate) mod secp256k1;
 pub(crate) mod secp256r1;
 pub mod winternitz;

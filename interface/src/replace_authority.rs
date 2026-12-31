@@ -90,6 +90,14 @@ impl ReplaceAuthorityInstruction {
                 }
                 (current_authority.to_vec(), new_authority.to_vec())
             },
+            AuthorityType::MlDsa44 | AuthorityType::MlDsa44Session => {
+                if current_authority.len() != 1312 || new_authority.len() != 1312 {
+                    return Err(anyhow::anyhow!(
+                        "current and new authority must match the target authority type"
+                    ));
+                }
+                (current_authority.to_vec(), new_authority.to_vec())
+            },
             _ => return Err(anyhow::anyhow!("unsupported target authority type")),
         };
 
